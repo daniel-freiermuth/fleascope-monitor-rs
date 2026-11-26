@@ -50,7 +50,8 @@ pub struct FleaWorker {
     pub x1: FleaProbe,
     pub x10: FleaProbe,
     pub batch_tx: tokio::sync::mpsc::Sender<Vec<f64>>,
-    pub digital_batch_tx: tokio::sync::mpsc::Sender<Vec<u16>>,
+    /// Digital-stream samples with the channel mask they were decoded with.
+    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, Vec<u16>)>,
     /// Whether the device is still attached. Nothing touches the port while paused, and
     /// every fleascope-rs call on an unplugged port panics, so the pause polls this.
     pub device_present: Box<dyn Fn() -> bool + Send + Sync>,
@@ -653,7 +654,7 @@ impl FleaWorker {
                     self.mark_connected();
                     {
                         profiling::scope!("send_digital_batch_channel");
-                        match self.digital_batch_tx.try_send(bitmasks) {
+                        match self.digital_batch_tx.try_send((channel_mask, bitmasks)) {
                             Ok(()) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                 tracing::debug!("Digital batch channel full - dropping batch (UI not draining fast enough)");
@@ -1506,10 +1507,11 @@ mod tests {
                 .unwrap();
             batches.push(batch);
         }
-        let [none, ch0, ch2] = streamed_batches();
+        let [none, ch0, ch2] = streamed_batches().map(|batch| (DIGITAL_MASK, batch));
         assert_eq!(
             batches,
-            [none.clone(), ch0.clone(), ch2.clone(), none, ch0, ch2]
+            [none.clone(), ch0.clone(), ch2.clone(), none, ch0, ch2],
+            "batches arrive in order, tagged with the stream's channel mask"
         );
         assert!(
             status_rx.borrow().connected,
@@ -1606,7 +1608,11 @@ mod tests {
         }
         if let Some(digital_rx) = &mut digital_rx {
             let [none, ..] = streamed_batches();
-            assert_eq!(digital_rx.try_recv().unwrap(), none, "first batch is kept");
+            assert_eq!(
+                digital_rx.try_recv().unwrap(),
+                (DIGITAL_MASK, none),
+                "first batch is kept"
+            );
             tokio::time::timeout(Duration::from_secs(2), digital_rx.recv())
                 .await
                 .expect("a drained channel must receive batches again")
