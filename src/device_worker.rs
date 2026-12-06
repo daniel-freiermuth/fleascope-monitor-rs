@@ -3,6 +3,7 @@ use arc_swap::ArcSwap;
 use fleascope_rs::flea_scope::CaptureConfigError;
 use fleascope_rs::{FleaProbe, IdleFleaScope, ProbeType, ReadStatus, ScopeReading};
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -77,11 +78,12 @@ impl FleaWorker {
         }
     }
 
+    /// `Break` on a requested `Exit`; `Err` only when the command could not be handled.
     async fn handle_control_command(
         &mut self,
         command: ControlCommand,
         fleascope: &mut IdleFleaScope,
-    ) -> Result<()> {
+    ) -> Result<ControlFlow<()>> {
         tracing::info!("Handling control command: {:?}", command);
 
         match command {
@@ -113,7 +115,7 @@ impl FleaWorker {
             }
             ControlCommand::Exit => {
                 tracing::info!("Exiting FleaWorker");
-                return Err(Error::msg("Exiting FleaWorker")); // Handle exit logic if needed
+                return Ok(ControlFlow::Break(()));
             }
             ControlCommand::Pause => {
                 self.set_as_paused();
@@ -122,7 +124,21 @@ impl FleaWorker {
                 self.set_as_running();
             }
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Handles `command`; `Break` when the worker must stop, whether requested or not.
+    async fn dispatch_command(
+        &mut self,
+        command: ControlCommand,
+        fleascope: &mut IdleFleaScope,
+    ) -> ControlFlow<()> {
+        self.handle_control_command(command, fleascope)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::info!("FleaWorker stopping: {e:#}");
+                ControlFlow::Break(())
+            })
     }
 
     fn is_running(&self) -> bool {
@@ -206,8 +222,8 @@ impl FleaWorker {
         loop {
             if let Ok(command) = self.control_rx.try_recv() {
                 tracing::info!("Received control command: {:?}", command);
-                if let Err(e) = self.handle_control_command(command, &mut fleascope).await {
-                    tracing::info!("FleaWorker stopping: {e:#}");
+                let flow = self.dispatch_command(command, &mut fleascope).await;
+                if flow.is_break() {
                     break;
                 }
                 continue;
@@ -248,8 +264,8 @@ impl FleaWorker {
                 }
                 if let Some(command) = command {
                     tracing::info!("Received calibration command while paused: {:?}", command);
-                    if let Err(e) = self.handle_control_command(command, &mut fleascope).await {
-                        tracing::info!("FleaWorker stopping: {e:#}");
+                    let flow = self.dispatch_command(command, &mut fleascope).await;
+                    if flow.is_break() {
                         break;
                     }
                 }
