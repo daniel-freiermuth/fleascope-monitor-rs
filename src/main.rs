@@ -49,26 +49,13 @@ impl eframe::App for FleaScopeApp {
                     }
                 });
 
-                ui.menu_button("View", |ui| {
-                    if ui.button("Reset Layout").clicked() {
-                        // Reset to default layout
-                    }
-                });
-
                 ui.menu_button("Help", |ui| {
-                    if ui.button("Demo Notifications").clicked() {
-                        self.notification_manager
-                            .add_info("This is an info notification");
-                        self.notification_manager
-                            .add_success("Operation completed successfully!");
-                        self.notification_manager
-                            .add_error("This is an error notification");
-                    }
-                    ui.separator();
                     if ui.button("About").clicked() {
-                        self.notification_manager.add_info(
-                            "FleaScope Live Oscilloscope v0.1.0\nBuilt with Rust and egui",
-                        );
+                        self.notification_manager.add_info(concat!(
+                            "FleaScope Live Oscilloscope v",
+                            env!("CARGO_PKG_VERSION"),
+                            "\nBuilt with Rust and egui"
+                        ));
                     }
                 });
 
@@ -82,9 +69,6 @@ impl eframe::App for FleaScopeApp {
         egui::Panel::bottom("status_panel").show(ui, |ui| {
             profiling::scope!("status_bar");
             ui.horizontal(|ui| {
-                ui.label("Status: Ready");
-                ui.separator();
-
                 ui.label(format!(
                     "Devices: {}",
                     self.device_manager.get_devices().len()
