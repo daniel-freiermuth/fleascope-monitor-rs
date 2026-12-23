@@ -47,6 +47,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared with the PR-only mutants job (mutants.yml), whose own cache could
+          # never be saved on master and so would start cold on every new PR.
+          shared-key: test
       - run: cargo test --locked
 
   advisories:
