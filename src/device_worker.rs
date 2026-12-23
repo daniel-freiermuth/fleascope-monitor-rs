@@ -13,6 +13,13 @@ use crate::device::{
     TriggeredCaptureConfig, WaveformConfig, WorkerStatus,
 };
 
+/// A capture ended because the device is gone; the worker can only wait to be removed.
+/// Every path that builds one has already published the disconnect (mostly through
+/// [`FleaWorker::lose_connection`]), and a recoverable `anyhow` error cannot reach the
+/// terminal path through `?`.
+#[derive(Debug)]
+struct ConnectionLost(Error);
+
 /// How often a paused worker checks that its device is still attached.
 const PRESENCE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -391,7 +398,7 @@ impl FleaWorker {
             };
             fleascope = match capture {
                 Ok(fleascope) => fleascope,
-                Err(e) => {
+                Err(ConnectionLost(e)) => {
                     tracing::error!("Capture failed: {e:#}");
                     return None;
                 }
@@ -425,7 +432,7 @@ impl FleaWorker {
         }
     }
 
-    /// Returns `Err` only when the connection is lost; the scope is consumed then.
+    /// The scope is consumed when the connection is lost.
     async fn handle_triggered_capture(
         &mut self,
         probe: ProbeType,
@@ -434,7 +441,7 @@ impl FleaWorker {
             trigger_config,
         }: TriggeredCaptureConfig,
         idle_scope: IdleFleaScope,
-    ) -> Result<IdleFleaScope> {
+    ) -> Result<IdleFleaScope, ConnectionLost> {
         let probe = match probe {
             ProbeType::X1 => &self.x1,
             ProbeType::X10 => &self.x10,
@@ -482,11 +489,11 @@ impl FleaWorker {
         };
         let mut fleascope_for_read = match star_res {
             Ok(fleascope_for_read) => fleascope_for_read,
-            Err((scope, CaptureConfigError::SerialTerminal(e))) => {
-                return self.start_failed("capture", scope, e.into(), true).await;
+            Err((_, CaptureConfigError::SerialTerminal(e))) => {
+                return Err(self.lose_connection_on_start("capture", e.into()).await);
             }
             Err((scope, e)) => {
-                return self.start_failed("capture", scope, e.into(), false).await;
+                return Ok(self.report_refusal("capture", scope, e.into()).await);
             }
         };
         tracing::debug!("Successfully started read operation on FleaScope");
@@ -527,8 +534,9 @@ impl FleaWorker {
                 }
                 Err(_) => {
                     tracing::error!("Error during hardware read: Connection lost");
-                    self.set_lost_connection().await;
-                    return Err(Error::msg("Connection lost during hardware read"));
+                    return Err(self
+                        .lose_connection(Error::msg("Connection lost during hardware read"))
+                        .await);
                 }
             }
             profiling::scope!("hardware_wait_polling_loop");
@@ -542,7 +550,10 @@ impl FleaWorker {
 
     /// Hands back the scope after cancelling a capture or stream; failing to
     /// cancel means the device is gone.
-    async fn stopped<E>(&mut self, stop_result: Result<IdleFleaScope, E>) -> Result<IdleFleaScope>
+    async fn stopped<E>(
+        &mut self,
+        stop_result: Result<IdleFleaScope, E>,
+    ) -> Result<IdleFleaScope, ConnectionLost>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -550,27 +561,37 @@ impl FleaWorker {
             Ok(scope) => Ok(scope),
             Err(e) => {
                 tracing::error!("Failed to stop device operation: {}", e);
-                self.set_lost_connection().await;
-                Err(Error::new(e).context("Connection lost while stopping device operation"))
+                Err(self
+                    .lose_connection(
+                        Error::new(e).context("Connection lost while stopping device operation"),
+                    )
+                    .await)
             }
         }
     }
 
-    /// Starting a capture or stream failed. A terminal error means the device is gone;
-    /// anything else is a configuration problem that would fail again on every retry,
-    /// so report it and pause.
-    async fn start_failed(
+    /// Publishes the disconnect and ends the capture as terminal.
+    async fn lose_connection(&mut self, error: Error) -> ConnectionLost {
+        self.set_lost_connection().await;
+        ConnectionLost(error)
+    }
+
+    /// Starting a capture or stream failed because the device is gone.
+    async fn lose_connection_on_start(&mut self, what: &str, error: Error) -> ConnectionLost {
+        tracing::error!("Failed to start {what}: {error:#}");
+        self.lose_connection(error.context(format!("Connection lost while starting {what}")))
+            .await
+    }
+
+    /// The device refused to start a capture or stream. This is a configuration
+    /// problem that would fail again on every retry, so report it and pause.
+    async fn report_refusal(
         &mut self,
         what: &str,
         scope: IdleFleaScope,
         error: Error,
-        connection_lost: bool,
-    ) -> Result<IdleFleaScope> {
+    ) -> IdleFleaScope {
         tracing::error!("Failed to start {what}: {error:#}");
-        if connection_lost {
-            self.set_lost_connection().await;
-            return Err(error.context(format!("Connection lost while starting {what}")));
-        }
         if let Err(e) = self
             .notify(Notification::Error(format!(
                 "Failed to start {what}: {error:#}"
@@ -580,7 +601,7 @@ impl FleaWorker {
             tracing::warn!("Could not report {what} failure: {e:#}");
         }
         self.set_as_paused();
-        Ok(scope)
+        scope
     }
 
     /// A closed channel counts as a change so the capture unblocks and `run` can shut down.
@@ -606,13 +627,13 @@ impl FleaWorker {
         false
     }
 
-    /// Returns `Err` only when the connection is lost; the scope is dropped then.
+    /// The scope is dropped when the connection is lost.
     async fn handle_continuous_capture(
         &mut self,
         probe: ProbeType,
         fleascope: IdleFleaScope,
         rate: &mut ReadRate,
-    ) -> Result<IdleFleaScope> {
+    ) -> Result<IdleFleaScope, ConnectionLost> {
         const BUFF_SIZE: usize = 512;
         let probe = match probe {
             ProbeType::X1 => &self.x1,
@@ -621,10 +642,10 @@ impl FleaWorker {
 
         let mut streaming_scope = match fleascope.stream() {
             Ok(streaming_scope) => streaming_scope,
-            Err((scope, e)) => {
-                return self
-                    .start_failed("continuous stream", scope, e.into(), true)
-                    .await;
+            Err((_, e)) => {
+                return Err(self
+                    .lose_connection_on_start("continuous stream", e.into())
+                    .await);
             }
         };
         let mut start_time = Instant::now();
@@ -664,7 +685,9 @@ impl FleaWorker {
                     {
                         return Ok(scope);
                     }
-                    return Err(Error::new(e).context("Connection lost during continuous read"));
+                    return Err(ConnectionLost(
+                        Error::new(e).context("Connection lost during continuous read"),
+                    ));
                 }
             }
             let now = Instant::now();
@@ -679,28 +702,26 @@ impl FleaWorker {
         }
     }
 
-    /// Returns `Err` only when the connection is lost; the scope is dropped then.
+    /// The scope is dropped when the connection is lost.
     async fn handle_digital_stream_capture(
         &mut self,
         channel_mask: u16,
         us_per_sample: u32,
         fleascope: IdleFleaScope,
         rate: &mut ReadRate,
-    ) -> Result<IdleFleaScope> {
+    ) -> Result<IdleFleaScope, ConnectionLost> {
         let n_samples = IdleFleaScope::compute_n_samples_per_packet(channel_mask, us_per_sample);
         let mut streaming_scope =
             match fleascope.digital_stream(channel_mask, us_per_sample, n_samples) {
                 Ok(streaming_scope) => streaming_scope,
-                Err((scope, CaptureConfigError::SerialTerminal(e))) => {
-                    return self
-                        .start_failed("digital stream", scope, e.into(), true)
-                        .await;
+                Err((_, CaptureConfigError::SerialTerminal(e))) => {
+                    return Err(self
+                        .lose_connection_on_start("digital stream", e.into())
+                        .await);
                 }
                 // E.g. firmware too old.
                 Err((scope, e)) => {
-                    return self
-                        .start_failed("digital stream", scope, e.into(), false)
-                        .await;
+                    return Ok(self.report_refusal("digital stream", scope, e.into()).await);
                 }
             };
         loop {
@@ -747,7 +768,9 @@ impl FleaWorker {
                     {
                         return Ok(scope);
                     }
-                    return Err(Error::new(e).context("Connection lost during digital stream"));
+                    return Err(ConnectionLost(
+                        Error::new(e).context("Connection lost during digital stream"),
+                    ));
                 }
             }
         }
