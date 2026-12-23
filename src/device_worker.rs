@@ -39,6 +39,13 @@ pub fn port_attached(port: &str) -> bool {
     }
 }
 
+/// Hands a continuous-stream batch to the plot without blocking the stream.
+pub fn send_continuous_batch(tx: &tokio::sync::broadcast::Sender<Arc<[f64]>>, batch: Arc<[f64]>) {
+    if tx.send(batch).is_err() {
+        tracing::warn!("Failed to send batch - receiver has been dropped");
+    }
+}
+
 pub struct FleaWorker {
     pub data: Arc<ArcSwap<DeviceData>>,
     /// Single source of truth for the worker's state; only the worker loop sends.
@@ -49,7 +56,7 @@ pub struct FleaWorker {
     pub waveform_rx: tokio::sync::watch::Receiver<WaveformConfig>,
     pub x1: FleaProbe,
     pub x10: FleaProbe,
-    pub batch_tx: tokio::sync::mpsc::Sender<Vec<f64>>,
+    pub batch_tx: tokio::sync::broadcast::Sender<Arc<[f64]>>,
     /// Digital-stream samples with the channel mask they were decoded with.
     pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, Vec<u16>)>,
     /// Whether the device is still attached. Nothing touches the port while paused, and
@@ -563,7 +570,7 @@ impl FleaWorker {
 
                 streaming_scope
                     .read(BUFF_SIZE)
-                    .map(|buffer| probe.voltages(&buffer).map(Iterator::collect::<Vec<f64>>))
+                    .map(|buffer| probe.voltages(&buffer).map(Iterator::collect::<Arc<[f64]>>))
             };
 
             match read_result {
@@ -572,18 +579,7 @@ impl FleaWorker {
                     match batch_result {
                         Ok(batch) => {
                             profiling::scope!("send_batch_channel");
-
-                            match self.batch_tx.try_send(batch) {
-                                Ok(()) => {}
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    tracing::debug!("Batch channel full - dropping batch (UI not draining fast enough)");
-                                }
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                    tracing::warn!(
-                                        "Failed to send batch - receiver has been dropped"
-                                    );
-                                }
-                            }
+                            send_continuous_batch(&self.batch_tx, batch);
                         }
                         Err(e) => {
                             tracing::error!("Failed to calibrate streamed batch: {}", e);
@@ -718,7 +714,7 @@ mod tests {
         let (_control_tx, control_rx) = tokio::sync::mpsc::channel(1);
         let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let (_waveform_tx, waveform_rx) = watch::channel(WaveformConfig::default());
-        let (batch_tx, _batch_rx) = tokio::sync::mpsc::channel(1);
+        let (batch_tx, _batch_rx) = tokio::sync::broadcast::channel(1);
         let (digital_batch_tx, _digital_batch_rx) = tokio::sync::mpsc::channel(1);
         let (status_tx, status_rx) = watch::channel(WorkerStatus {
             running: true,

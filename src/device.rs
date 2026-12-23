@@ -51,8 +51,9 @@ impl DeviceManager {
         let (notification_tx, notification_rx) = tokio::sync::mpsc::channel::<Notification>(32);
 
         // Create continuous batch streaming channel (bounded to prevent unbounded memory growth
-        // when UI rendering falls behind the capture rate)
-        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<Vec<f64>>(128);
+        // when UI rendering falls behind the capture rate). Once full, each new batch
+        // overwrites the oldest and the plot learns how many it lost.
+        let (batch_tx, batch_rx) = tokio::sync::broadcast::channel(128);
         // Digital packets hold only a few dozen samples, so allow many more in flight.
         // Each carries the channel mask it was decoded with.
         let (digital_batch_tx, digital_batch_rx) =

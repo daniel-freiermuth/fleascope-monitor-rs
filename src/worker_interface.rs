@@ -37,7 +37,7 @@ pub struct FleaScopeDevice {
     control_signal_tx: tokio::sync::mpsc::Sender<ControlCommand>, // Channel for calibration commands
     pub notification_rx: tokio::sync::mpsc::Receiver<Notification>, // Channel for calibration results
     waveform_tx: Sender<WaveformConfig>, // Channel for waveform configuration
-    pub batch_rx: tokio::sync::mpsc::Receiver<Vec<f64>>, // Channel for continuous batches
+    pub batch_rx: tokio::sync::broadcast::Receiver<Arc<[f64]>>, // Channel for continuous batches
     pub digital_batch_rx: tokio::sync::mpsc::Receiver<(u16, Vec<u16>)>, // Channel for digital-stream batches and their channel mask
     triggered_config: TriggeredCaptureConfig,
     continuous_config: ContinuousCaptureConfig,
@@ -61,7 +61,7 @@ impl FleaScopeDevice {
         initial_config: CaptureConfig,
         waveform_tx: Sender<WaveformConfig>,
         initial_waveform: WaveformConfig,
-        batch_rx: tokio::sync::mpsc::Receiver<Vec<f64>>,
+        batch_rx: tokio::sync::broadcast::Receiver<Arc<[f64]>>,
         digital_batch_rx: tokio::sync::mpsc::Receiver<(u16, Vec<u16>)>,
     ) -> Self {
         let mut triggered_config = TriggeredCaptureConfig {

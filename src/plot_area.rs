@@ -5,14 +5,25 @@ use crate::{
 use egui::{Color32, RichText};
 use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct ContinuousBuffer {
     samples: VecDeque<f64>,
+    /// Runs of consecutive samples in `samples`, oldest first. Batches lost while the
+    /// UI was not draining separate one run from the next.
+    runs: VecDeque<Run>,
     sample_rate_hz: u32,
     /// Samples received since creation; the global index of the next sample.
     total_samples: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    /// Global index of the run's first sample.
+    first_index: u64,
+    len: usize,
 }
 
 /// Running mean of the samples falling into one plot bin.
@@ -33,46 +44,133 @@ impl ContinuousBuffer {
     pub fn new(sample_rate_hz: u32) -> Self {
         Self {
             samples: VecDeque::new(),
+            runs: VecDeque::new(),
             sample_rate_hz,
             total_samples: 0,
         }
     }
 
-    pub fn add_batch(&mut self, batch: Vec<f64>) {
+    pub fn add_batch(&mut self, batch: &[f64]) {
         profiling::scope!("ContinuousBuffer::add_batch");
 
+        match self.runs.back_mut() {
+            Some(run) if run.first_index + run.len as u64 == self.total_samples => {
+                run.len += batch.len();
+            }
+            _ => self.runs.push_back(Run {
+                first_index: self.total_samples,
+                len: batch.len(),
+            }),
+        }
         self.total_samples += batch.len() as u64;
         self.samples.extend(batch);
+    }
+
+    /// Appends every batch the worker has sent since the last frame. Batches the
+    /// channel overwrote while the UI was not draining leave a gap in the time axis,
+    /// so the samples before it are not joined to the ones after it.
+    pub fn drain_batches(&mut self, rx: &mut tokio::sync::broadcast::Receiver<Arc<[f64]>>) {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let mut lost_batches = 0;
+        loop {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    profiling::scope!("add_single_batch");
+                    tracing::debug!("Received batch with {} points", batch.len());
+                    if lost_batches > 0 {
+                        // The worker reads fixed-size batches, so the lost ones were this long too.
+                        self.total_samples += lost_batches * batch.len() as u64;
+                        lost_batches = 0;
+                    }
+                    self.add_batch(&batch);
+                }
+                Err(TryRecvError::Lagged(n)) => {
+                    tracing::debug!("UI fell behind: {n} continuous batches were overwritten");
+                    lost_batches += n;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
     }
 
     fn cleanup_old_batches(&mut self, keep_time: f64) {
         profiling::scope!("ContinuousBuffer::cleanup_old_batches");
 
-        let keep_samples = (keep_time * self.sample_rate_hz as f64) as usize;
-        let excess = self.samples.len().saturating_sub(keep_samples);
-        self.samples.drain(..excess);
+        let keep_samples = (keep_time * self.sample_rate_hz as f64) as u64;
+        let cutoff = self.total_samples.saturating_sub(keep_samples);
+        while let Some(run) = self.runs.front_mut() {
+            let excess = (cutoff.saturating_sub(run.first_index) as usize).min(run.len);
+            self.samples.drain(..excess);
+            if excess < run.len {
+                run.first_index += excess as u64;
+                run.len -= excess;
+                break;
+            }
+            self.runs.pop_front();
+        }
     }
 
-    /// Mean-decimates the last `window_duration` seconds to about one point per pixel.
+    /// Mean-decimates the last `window_duration` seconds to about one point per pixel,
+    /// as one (times, values) segment per run, so no line spans lost batches. With
+    /// `wrap`, a run crossing the wrap point is split there into two segments.
     /// Bins are aligned to absolute time so they stay put while the signal scrolls.
     pub fn get_data_in_window(
         &self,
         window_duration: f64,
         wrap: bool,
         plot_width: u32,
-    ) -> (Vec<f64>, Vec<f64>) {
+    ) -> Vec<(Vec<f64>, Vec<f64>)> {
         profiling::scope!("ContinuousBuffer::get_data_in_window");
 
         let rate = f64::from(self.sample_rate_hz);
-        let window_len = ((window_duration * rate).round() as usize).min(self.samples.len());
-        let skip = self.samples.len() - window_len;
-        let first_index = self.total_samples - self.samples.len() as u64 + skip as u64;
+        let window_start = self
+            .total_samples
+            .saturating_sub((window_duration * rate).round() as u64);
+        let mut segments = Vec::new();
+        let mut run_start = 0;
+        for run in &self.runs {
+            let skip = (window_start.saturating_sub(run.first_index) as usize).min(run.len);
+            let samples = self.samples.range(run_start + skip..run_start + run.len);
+            run_start += run.len;
+            let mut points = Self::decimate(
+                samples,
+                run.first_index + skip as u64,
+                rate,
+                window_duration,
+                plot_width,
+            );
+            if wrap {
+                for (t, _) in &mut points {
+                    *t %= window_duration;
+                }
+                // Wrapped times fall back to the start where the run crosses the wrap point.
+                segments.extend(
+                    points
+                        .chunk_by(|a, b| a.0 < b.0)
+                        .map(|lap| lap.iter().copied().unzip()),
+                );
+            } else if !points.is_empty() {
+                segments.push(points.into_iter().unzip());
+            }
+        }
+        segments
+    }
+
+    /// Bins consecutive samples starting at global index `first_index`.
+    fn decimate<'a>(
+        samples: impl Iterator<Item = &'a f64>,
+        first_index: u64,
+        rate: f64,
+        window_duration: f64,
+        plot_width: u32,
+    ) -> Vec<(f64, f64)> {
         // Bin ids come from integer sample indices so float error never moves a
         // sample across a bin edge.
         let samples_per_bin = window_duration * rate / f64::from(plot_width);
 
         let mut bins: Vec<Bin> = Vec::with_capacity(plot_width as usize + 2);
-        for (i, &v) in self.samples.range(skip..).enumerate() {
+        for (i, &v) in samples.enumerate() {
             let index = first_index + i as u64;
             let id = (index as f64 / samples_per_bin).floor() as i64;
             match bins.last_mut() {
@@ -93,14 +191,7 @@ impl ContinuousBuffer {
         let full_bins = bins
             .get(1..bins.len().saturating_sub(1))
             .unwrap_or_default();
-        let mut points: Vec<(f64, f64)> = full_bins.iter().map(|b| (b.t_min, b.mean())).collect();
-        if wrap {
-            for (t, _) in &mut points {
-                *t %= window_duration;
-            }
-            points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        }
-        points.into_iter().unzip()
+        full_bins.iter().map(|b| (b.t_min, b.mean())).collect()
     }
 }
 
@@ -400,7 +491,8 @@ impl PlotArea {
             });
     }
 
-    fn get_analog_data(&mut self, device: &mut FleaScopeDevice) -> (Vec<f64>, Vec<f64>) {
+    /// One (times, values) segment per unbroken run of samples.
+    fn get_analog_data(&mut self, device: &mut FleaScopeDevice) -> Vec<(Vec<f64>, Vec<f64>)> {
         profiling::scope!("get_plot_data");
 
         match &device.get_capture_mode() {
@@ -417,12 +509,7 @@ impl PlotArea {
                             ContinuousBuffer::new(51_436)
                         }); // 1 second max buffer
 
-                    while let Ok(batch) = device.batch_rx.try_recv() {
-                        profiling::scope!("add_single_batch");
-                        tracing::debug!("Received batch with {} points", batch.len());
-                        // Get or create buffer for this device
-                        buffer.add_batch(batch);
-                    }
+                    buffer.drain_batches(&mut device.batch_rx);
                     tracing::debug!("Cleaning up old batches");
                     buffer.cleanup_old_batches(device.get_continuous_config().buffer_time);
                 }
@@ -439,17 +526,17 @@ impl PlotArea {
                         self.width,
                     )
                 } else {
-                    (vec![], vec![])
+                    Vec::new()
                 }
             }
             CaptureModeFlat::Triggered => {
                 let data = device.data.load();
                 profiling::scope!("triggered_mode_data");
-                data.get_analog_data()
+                vec![data.get_analog_data()]
             }
             CaptureModeFlat::DigitalStream => {
                 // No analog channel in digital stream mode
-                (vec![], vec![])
+                Vec::new()
             }
         }
     }
@@ -462,9 +549,9 @@ impl PlotArea {
     ) {
         profiling::scope!("PlotArea::render_analog_plot");
 
-        let (x_data, y_data) = self.get_analog_data(device);
+        let segments = self.get_analog_data(device);
 
-        if x_data.is_empty() {
+        if segments.iter().all(|(x_data, _)| x_data.is_empty()) {
             ui.label("No data available");
             return;
         }
@@ -478,18 +565,21 @@ impl PlotArea {
             .allow_scroll(false);
 
         let plot_response = plot.show(ui, |plot_ui| {
-            let filtered_data: Vec<[f64; 2]> = x_data
-                .iter()
-                .zip(y_data.iter())
-                .map(|(x, y)| [*x, *y])
-                .collect();
+            // One line per segment, so nothing is drawn across lost samples.
+            for (x_data, y_data) in segments {
+                let filtered_data: Vec<[f64; 2]> = x_data
+                    .iter()
+                    .zip(y_data.iter())
+                    .map(|(x, y)| [*x, *y])
+                    .collect();
 
-            if !filtered_data.is_empty() {
-                let filtered_points = PlotPoints::from(filtered_data);
-                let line = Line::new("Analog", filtered_points)
-                    .color(self.colors[0])
-                    .width(2.0);
-                plot_ui.line(line);
+                if !filtered_data.is_empty() {
+                    let filtered_points = PlotPoints::from(filtered_data);
+                    let line = Line::new("Analog", filtered_points)
+                        .color(self.colors[0])
+                        .width(2.0);
+                    plot_ui.line(line);
+                }
             }
         });
         self.width = plot_response.response.rect.width() as u32;
@@ -624,6 +714,7 @@ impl PlotArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_worker::send_continuous_batch;
 
     /// After ~33 min of streaming at 1 MHz, absolute bin ids exceed `i32::MAX`
     /// for the smallest window; binning must still produce the window.
@@ -631,9 +722,11 @@ mod tests {
     fn bins_window_after_long_capture() {
         let mut buf = ContinuousBuffer::new(1_000_000);
         buf.total_samples = 2_000_000_000;
-        buf.add_batch(vec![1.0; 1000]);
+        buf.add_batch(&[1.0; 1000]);
 
-        let (times, values) = buf.get_data_in_window(0.001, false, 1500);
+        let mut segments = buf.get_data_in_window(0.001, false, 1500);
+        assert_eq!(segments.len(), 1);
+        let (times, values) = segments.remove(0);
 
         // Bins are narrower than a sample: one point per sample minus both edge bins.
         assert_eq!(times.len(), 998);
@@ -642,13 +735,89 @@ mod tests {
         assert!(values.iter().all(|&v| (v - 1.0).abs() < f64::EPSILON));
     }
 
+    /// While the UI is not draining (window minimized, frames skipped) the worker
+    /// streams on. The next frame must show the newest batches, keep the history it
+    /// already drew, and not join the two as if nothing was lost in between.
+    #[test]
+    fn stalled_ui_shows_newest_batches_after_a_gap_in_its_history() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let mut buf = ContinuousBuffer::new(1000);
+        for _ in 0..5 {
+            send_continuous_batch(&tx, Arc::new([0.0; 10]));
+            buf.drain_batches(&mut rx);
+        }
+        for i in 1..=6 {
+            send_continuous_batch(&tx, Arc::new([f64::from(i); 10]));
+        }
+        // Six batches arrive during the stall; the channel holds four.
+        buf.drain_batches(&mut rx);
+        buf.cleanup_old_batches(1.0);
+
+        // One point per sample, both edge bins of each segment dropped.
+        let segments = buf.get_data_in_window(1.0, false, 1000);
+        assert_eq!(segments.len(), 2);
+        let (history_times, history) = &segments[0];
+        assert_eq!(history, &[0.0; 48]);
+        assert!((history_times[0] - 0.001).abs() < 1e-9);
+        let (times, values) = &segments[1];
+        let newest: Vec<f64> = (3..=6).flat_map(|i| [f64::from(i); 10]).collect();
+        assert_eq!(values, &newest[1..newest.len() - 1]);
+        // Batch 3 starts at sample 70: after the 50 drawn samples and the lost batches 1 and 2.
+        assert!((times[0] - 0.071).abs() < 1e-9, "first point at {times:?}");
+    }
+
+    /// In wrap mode a run that crosses the wrap point is drawn as two lines, so no
+    /// line connects its newest point back to its oldest across the lost samples.
+    #[test]
+    fn wrapped_run_is_split_at_the_wrap_point() {
+        // 1 kHz, 1 s window ending at sample 1300: received 300..1100 and 1200..1300.
+        let mut buf = ContinuousBuffer::new(1000);
+        buf.add_batch(&[0.0; 1100]);
+        buf.total_samples += 100;
+        buf.add_batch(&[1.0; 100]);
+
+        let segments = buf.get_data_in_window(1.0, true, 1000);
+        let spans: Vec<(f64, f64)> = segments
+            .iter()
+            .map(|(times, _)| {
+                assert!(times.is_sorted_by(|a, b| a < b), "unordered: {times:?}");
+                (times[0], times[times.len() - 1])
+            })
+            .collect();
+        for (i, a) in spans.iter().enumerate() {
+            // Nothing is drawn over the lost samples at 0.1..0.2 s.
+            assert!(a.1 < 0.1 || a.0 > 0.2, "segment {a:?} spans the gap");
+            for b in &spans[i + 1..] {
+                assert!(a.1 < b.0 || b.1 < a.0, "segments {a:?} and {b:?} overlap");
+            }
+        }
+    }
+
+    /// Lost batches older than the window take the history before them out with them.
+    #[test]
+    fn cleanup_drops_runs_that_left_the_window() {
+        let mut buf = ContinuousBuffer::new(1000);
+        buf.add_batch(&[0.0; 10]);
+        buf.total_samples += 500;
+        buf.add_batch(&[1.0; 600]);
+        buf.cleanup_old_batches(0.5);
+
+        let segments = buf.get_data_in_window(0.5, false, 500);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].1, [1.0; 498]);
+        assert_eq!(buf.samples.len(), 500);
+    }
+
     #[test]
     fn decimates_to_bin_means_without_partial_edge_bins() {
         // 1 kHz, 1 s window, 100 px: 10 samples per bin alternating 0/2.
         let mut buf = ContinuousBuffer::new(1000);
-        buf.add_batch((0..1000).map(|i| f64::from(i % 2) * 2.0).collect());
+        let batch: Vec<f64> = (0..1000).map(|i| f64::from(i % 2) * 2.0).collect();
+        buf.add_batch(&batch);
 
-        let (times, values) = buf.get_data_in_window(1.0, false, 100);
+        let mut segments = buf.get_data_in_window(1.0, false, 100);
+        assert_eq!(segments.len(), 1);
+        let (times, values) = segments.remove(0);
 
         assert_eq!(times.len(), 98);
         assert!(times.windows(2).all(|w| w[0] < w[1]));
