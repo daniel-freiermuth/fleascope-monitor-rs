@@ -427,6 +427,8 @@ impl PlotArea {
 
         ui.separator();
 
+        self.drop_stale_continuous_buffers(device_manager.get_devices());
+
         // Use a more efficient scroll area that takes available space
         let available_height = ui.available_height();
 
@@ -496,6 +498,16 @@ impl PlotArea {
                     });
                 }
             });
+    }
+
+    /// Drops the continuous buffers of devices that are gone or no longer streaming, so
+    /// the next stream starts on an empty plot instead of joining the old samples.
+    fn drop_stale_continuous_buffers(&mut self, devices: &[FleaScopeDevice]) {
+        self.continuous_buffers.retain(|name, _| {
+            devices.iter().any(|device| {
+                device.name == *name && device.get_capture_mode() == CaptureModeFlat::Continuous
+            })
+        });
     }
 
     /// One (times, values) segment per unbroken run of samples.
@@ -732,6 +744,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::device::{CaptureMode, WaveformConfig};
     use crate::device_worker::send_continuous_batch;
 
     /// After ~33 min of streaming at 1 MHz, absolute bin ids exceed `i32::MAX`
@@ -824,6 +837,105 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].1, [1.0; 498]);
         assert_eq!(buf.samples.len(), 500);
+    }
+
+    /// A device as `DeviceManager::add_device` builds it, minus the worker; returns the
+    /// sender the worker would stream continuous batches into.
+    fn test_device(
+        name: &str,
+        mode: CaptureMode,
+    ) -> (FleaScopeDevice, tokio::sync::broadcast::Sender<Arc<[f64]>>) {
+        let config = crate::device::CaptureConfig {
+            probe_multiplier: fleascope_rs::ProbeType::X1,
+            mode,
+        };
+        let (config_tx, _) = tokio::sync::watch::channel(config.clone());
+        let (_, status_rx) = tokio::sync::watch::channel(crate::device::WorkerStatus {
+            running: true,
+            connected: true,
+            update_rate: 0.0,
+        });
+        let (control_tx, _) = tokio::sync::mpsc::channel(1);
+        let (_, notification_rx) = tokio::sync::mpsc::channel(1);
+        let (waveform_tx, _) = tokio::sync::watch::channel(WaveformConfig::default());
+        let (batch_tx, batch_rx) = tokio::sync::broadcast::channel(128);
+        let (_, digital_batch_rx) = tokio::sync::mpsc::channel(1);
+        let data = Arc::new(arc_swap::ArcSwap::from_pointee(crate::device::DeviceData {
+            x_values: Vec::new(),
+            data_points: Vec::new(),
+            last_update: Instant::now(),
+        }));
+        let device = FleaScopeDevice::new(
+            name.to_owned(),
+            config_tx,
+            data,
+            status_rx,
+            control_tx,
+            notification_rx,
+            config,
+            waveform_tx,
+            WaveformConfig::default(),
+            batch_rx,
+            digital_batch_rx,
+        );
+        (device, batch_tx)
+    }
+
+    /// The analog data `PlotArea::ui` draws for each of `devices` in one frame.
+    fn frame(plot: &mut PlotArea, devices: &mut [FleaScopeDevice]) -> Vec<Vec<f64>> {
+        plot.drop_stale_continuous_buffers(devices);
+        devices
+            .iter_mut()
+            .map(|device| {
+                plot.get_analog_data(device)
+                    .into_iter()
+                    .flat_map(|(_, values)| values)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Returning to Continuous starts a new stream; the samples streamed before the
+    /// switch to Triggered must not be drawn as if they directly preceded it.
+    #[test]
+    fn continuous_plot_restarts_after_triggered_capture() {
+        let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        let mut devices = [device];
+        let mut plot = PlotArea::default();
+        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        assert!(frame(&mut plot, &mut devices)[0].contains(&1.0));
+
+        devices[0].set_capture_mode(CaptureModeFlat::Triggered);
+        frame(&mut plot, &mut devices);
+        devices[0].set_capture_mode(CaptureModeFlat::Continuous);
+        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        let values = frame(&mut plot, &mut devices).remove(0);
+
+        assert_ne!(values, [] as [f64; 0]);
+        assert!(
+            values.iter().all(|&v| (v - 5.0).abs() < f64::EPSILON),
+            "old stream drawn: {values:?}"
+        );
+    }
+
+    /// A device removed and added again under the same name streams into a new plot.
+    #[test]
+    fn readded_device_does_not_inherit_the_removed_devices_stream() {
+        let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        let mut plot = PlotArea::default();
+        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        frame(&mut plot, &mut [device]);
+        frame(&mut plot, &mut []);
+
+        let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        let values = frame(&mut plot, &mut [device]).remove(0);
+
+        assert_ne!(values, [] as [f64; 0]);
+        assert!(
+            values.iter().all(|&v| (v - 5.0).abs() < f64::EPSILON),
+            "removed device's stream drawn: {values:?}"
+        );
     }
 
     #[test]
