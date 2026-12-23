@@ -95,15 +95,22 @@ pub fn send_continuous_batch(
 struct ReadRate {
     count: u32,
     since: Instant,
+    /// When the last read was counted.
+    last_read: Instant,
+    /// Whole seconds without a read already reported by `stalled_rate`.
+    stalled_secs: u64,
     /// The capture mode the reads are counted for.
     mode: Option<std::mem::Discriminant<CaptureMode>>,
 }
 
 impl ReadRate {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             count: 0,
-            since: Instant::now(),
+            since: now,
+            last_read: now,
+            stalled_secs: 0,
             mode: None,
         }
     }
@@ -133,7 +140,28 @@ impl ReadRate {
             rate
         });
         self.count += 1;
+        self.last_read = Instant::now();
+        self.stalled_secs = 0;
         rate
+    }
+
+    /// Reads taken with other settings say nothing about the new ones: restarts
+    /// the window at the last read, which it keeps.
+    fn restart_at_last_read(&mut self) {
+        self.count = self.count.min(1);
+        self.since = self.last_read;
+    }
+
+    /// No read for `n` whole seconds means at most `1 / n` reads per second.
+    /// Returns that bound once per second while no read is counted.
+    fn stalled_rate(&mut self) -> Option<f64> {
+        let secs = self.last_read.elapsed().as_secs();
+        (secs > self.stalled_secs).then(|| {
+            self.stalled_secs = secs;
+            #[allow(clippy::cast_precision_loss, reason = "seconds of a stall")]
+            let bound = 1.0 / secs as f64;
+            bound
+        })
     }
 }
 
@@ -297,6 +325,19 @@ impl FleaWorker {
         });
     }
 
+    /// Lowers the published rate to `bound` while no read arrives.
+    fn publish_stalled_rate(&self, rate: &mut ReadRate) {
+        if let Some(bound) = rate.stalled_rate() {
+            self.status_tx.send_if_modified(|status| {
+                let changed = status.running && status.update_rate > bound;
+                if changed {
+                    status.update_rate = bound;
+                }
+                changed
+            });
+        }
+    }
+
     /// A successful read proves the device is reachable and is the newest data.
     fn mark_read(&self) {
         self.status_tx.send_modify(|status| {
@@ -392,6 +433,10 @@ impl FleaWorker {
             }
 
             tracing::debug!("Device is running, starting data generation");
+            // A new trigger or time frame keeps the mode, but not the rate.
+            if self.config_change_rx.has_changed().unwrap_or(false) {
+                rate.restart_at_last_read();
+            }
             let capture_config = self.config_change_rx.borrow_and_update().clone();
             // A triggered capture publishes only once it completes, possibly never.
             if rate.restart_on_mode_change(&capture_config.mode) {
@@ -404,6 +449,7 @@ impl FleaWorker {
                             capture_config.probe_multiplier,
                             triggered,
                             fleascope,
+                            &mut rate,
                         )
                         .await;
                     self.count_read(&mut rate);
@@ -477,6 +523,7 @@ impl FleaWorker {
             trigger_config,
         }: TriggeredCaptureConfig,
         idle_scope: IdleFleaScope,
+        rate: &mut ReadRate,
     ) -> Result<IdleFleaScope, ConnectionLost> {
         let probe = match probe {
             ProbeType::X1 => &self.x1,
@@ -567,6 +614,9 @@ impl FleaWorker {
                 }
                 Ok(ReadStatus::Pending(scope)) => {
                     fleascope_for_read = scope;
+                    // The capture publishes its rate only once it completes; until
+                    // then a trigger that never fires must not leave the old rate up.
+                    self.publish_stalled_rate(rate);
                 }
                 Err(_) => {
                     tracing::error!("Error during hardware read: Connection lost");
@@ -888,6 +938,80 @@ mod tests {
         (worker, status_rx)
     }
 
+    /// A trigger whose captures come in bursts with gaps of a second or more is
+    /// working normally: the stall bound only lowers the shown rate, and the
+    /// capture that ends the gap still counts the burst before it.
+    #[test]
+    fn read_after_stall_keeps_reads_before_it() {
+        let mut rate = ReadRate::new();
+        for _ in 0..10 {
+            assert_eq!(rate.count(), None);
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(rate.stalled_rate(), Some(1.0));
+
+        let after_gap = rate.count().expect("the gap is over a second long");
+        assert!(
+            after_gap > 5.0,
+            "10 reads in about 1.1 s, yet the rate is {after_gap}"
+        );
+    }
+
+    /// The pending loop polls without pause: the stall bound must come once per
+    /// whole second, not on every poll.
+    #[test]
+    fn stalled_rate_reports_each_second_once() {
+        let mut rate = ReadRate {
+            last_read: Instant::now()
+                .checked_sub(Duration::from_millis(1050))
+                .unwrap(),
+            ..ReadRate::new()
+        };
+        assert_eq!(rate.stalled_rate(), Some(1.0));
+        assert_eq!(rate.stalled_rate(), None, "the same second again");
+    }
+
+    /// The stall bound only ever lowers RATE: a rate already at the bound is
+    /// not sent again, so the UI is not woken on every second of a stall.
+    #[test]
+    fn stalled_rate_at_shown_rate_is_not_republished() {
+        let (worker, mut status_rx) = test_worker();
+        worker
+            .status_tx
+            .send_modify(|status| status.update_rate = 1.0);
+        status_rx.mark_unchanged();
+        let mut rate = ReadRate {
+            last_read: Instant::now()
+                .checked_sub(Duration::from_millis(1050))
+                .unwrap(),
+            ..ReadRate::new()
+        };
+
+        worker.publish_stalled_rate(&mut rate);
+        assert!(
+            !status_rx.has_changed().unwrap(),
+            "RATE already shows the bound, yet it was sent again"
+        );
+    }
+
+    /// Reads of the previous trigger must not be divided by the wait for the new
+    /// one and push RATE back up once it fires.
+    #[test]
+    fn read_after_restart_does_not_count_reads_before_it() {
+        let mut rate = ReadRate::new();
+        for _ in 0..20 {
+            assert_eq!(rate.count(), None);
+        }
+        rate.restart_at_last_read();
+        std::thread::sleep(Duration::from_millis(1100));
+
+        let after_restart = rate.count().expect("the wait is over a second long");
+        assert!(
+            after_restart < 1.0,
+            "one read in over a second, yet the rate is {after_restart}"
+        );
+    }
+
     /// The UI derives the RUN/STOP button from the worker status channel
     /// (`control_panel.rs`). Resume after Pause must publish `running = true`,
     /// otherwise the device stays "paused" in the UI forever.
@@ -1037,6 +1161,9 @@ mod tests {
         /// Send 512 zero samples per poll while a continuous `stream` runs; the stream
         /// ends on CTRL-C with the prompt, like the firmware.
         streams_samples: bool,
+        /// While set, leave `scope` captures unanswered, like a trigger waiting for
+        /// its edge; clearing it answers the pending capture, like the edge arriving.
+        trigger_held: Option<Arc<AtomicBool>>,
     }
 
     #[cfg(unix)]
@@ -1048,7 +1175,33 @@ mod tests {
                 trigger_never_fires: false,
                 stream_stays_silent: false,
                 streams_samples: false,
+                trigger_held: None,
             }
+        }
+    }
+
+    #[cfg(unix)]
+    impl FakeFirmware {
+        /// Poll often enough to stream packets at a steady pace, or to answer a held
+        /// capture soon after its trigger is released.
+        fn polls_fast(&self) -> bool {
+            self.digital_packets.is_some() || self.streams_samples || self.trigger_held.is_some()
+        }
+
+        /// Whether a `scope` capture started now stays unanswered.
+        fn scope_waits(&self) -> bool {
+            self.trigger_never_fires
+                || self
+                    .trigger_held
+                    .as_ref()
+                    .is_some_and(|held| held.load(Ordering::SeqCst))
+        }
+
+        /// Whether a held trigger has been released, which answers a pending capture.
+        fn trigger_released(&self) -> bool {
+            self.trigger_held
+                .as_ref()
+                .is_some_and(|held| !held.load(Ordering::SeqCst))
         }
     }
 
@@ -1073,8 +1226,7 @@ mod tests {
             use std::io::{ErrorKind, Read as _, Write as _};
 
             let (mut master, slave) = serialport::TTYPort::pair().unwrap();
-            if firmware.digital_packets.is_some() || firmware.streams_samples {
-                // Poll often enough to stream packets at a steady pace.
+            if firmware.polls_fast() {
                 master.set_timeout(Duration::from_millis(5)).unwrap();
             }
             let plugged = Arc::new(AtomicBool::new(true));
@@ -1127,7 +1279,7 @@ mod tests {
                                                 streaming = true;
                                                 packets = &samples;
                                                 next_packet = 0;
-                                            } else if (firmware.trigger_never_fires
+                                            } else if (firmware.scope_waits()
                                                 && command.starts_with(b"scope "))
                                                 || (firmware.stream_stays_silent
                                                     && command == b"stream")
@@ -1144,6 +1296,10 @@ mod tests {
                             }
                             Err(e) if e.kind() == ErrorKind::TimedOut => {}
                             Err(e) => return Err(e),
+                        }
+                        if capturing && firmware.trigger_released() {
+                            capturing = false;
+                            master.write_all(b"> ")?;
                         }
                         if streaming && !packets.is_empty() {
                             match master.write_all(&packets[next_packet % packets.len()]) {
@@ -1862,6 +2018,119 @@ mod tests {
         assert!(
             status.running && status.update_rate < 1.0,
             "no triggered capture completed, yet RATE shows {status:?}"
+        );
+
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+        device.remove_after_worker_closed_port();
+    }
+
+    /// Switching between triggered captures keeps the mode, so nothing resets the
+    /// rate; a pending capture whose trigger never fires must still let RATE fall
+    /// instead of showing the rate of the captures before it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn triggered_rate_falls_while_trigger_pending() {
+        const PREVIOUS_RATE: f64 = 20.0;
+        let (mut worker, status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        worker
+            .status_tx
+            .send_modify(|status| status.update_rate = PREVIOUS_RATE);
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Triggered(TriggeredCaptureConfig::default()),
+            })
+            .unwrap();
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            trigger_never_fires: true,
+            ..FakeFirmware::default()
+        });
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        assert!(
+            device.wait_until_written(|w| w.contains("scope ")).await,
+            "a triggered capture must start: {:?}",
+            device.written()
+        );
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let status = *status_rx.borrow();
+        assert!(
+            status.running && status.update_rate < 1.0,
+            "no triggered capture completed for 2 s, yet RATE shows {status:?}"
+        );
+
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+        device.remove_after_worker_closed_port();
+    }
+
+    /// A new trigger keeps the mode, so only the settings change drops the reads of
+    /// the old trigger: once the new one fires after a long wait, RATE must show
+    /// that wait, not the old reads divided by it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rate_after_new_trigger_fires_excludes_old_trigger_reads() {
+        let (mut worker, mut status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Triggered(TriggeredCaptureConfig::default()),
+            })
+            .unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            trigger_held: Some(held.clone()),
+            ..FakeFirmware::default()
+        });
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        let fast = tokio::time::timeout(
+            Duration::from_secs(3),
+            status_rx.wait_for(|status| status.update_rate > 1.0),
+        )
+        .await
+        .is_ok();
+        assert!(fast, "captures that fire at once must publish a high rate");
+        // Fill the next rate window with reads of the old trigger.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        held.store(true, Ordering::SeqCst);
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Triggered(TriggeredCaptureConfig {
+                    time_frame: 0.2,
+                    ..TriggeredCaptureConfig::default()
+                }),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let stalled = status_rx.borrow_and_update().update_rate;
+        assert!(
+            stalled < 1.0,
+            "the stall must lower RATE, yet it is {stalled}"
+        );
+
+        held.store(false, Ordering::SeqCst);
+        let fired = tokio::time::timeout(Duration::from_secs(1), status_rx.changed())
+            .await
+            .is_ok();
+        let status = *status_rx.borrow();
+        assert!(fired, "the capture that fires must publish its rate");
+        assert!(
+            status.running && status.update_rate < 1.0,
+            "one capture in over 2 s, yet RATE shows {status:?}"
         );
 
         drop(ui);
