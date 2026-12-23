@@ -38,7 +38,8 @@ pub struct FleaScopeDevice {
     pub name: String,
     pub data: Arc<ArcSwap<DeviceData>>, // Changed to Arc<ArcSwap> for sharing between threads
     status_rx: watch::Receiver<WorkerStatus>, // Worker state, published by the worker loop only
-    pub enabled_channels: [bool; 10],   // 1 analog + 9 digital
+    analog_enabled: bool,               // Whether the analog channel is shown
+    digital_enabled: [bool; 9],         // Whether D0..D8 are shown, indexed by bit
     probe_multiplier: ProbeType,        // Probe selection
     waveform_config: WaveformConfig,    // Waveform generator configuration
     config_change_tx: watch::Sender<CaptureConfig>, // Channel for configuration changes
@@ -86,7 +87,8 @@ impl FleaScopeDevice {
             name,
             data,
             status_rx,
-            enabled_channels: [true; 10], // All channels enabled by default
+            analog_enabled: true, // All channels enabled by default
+            digital_enabled: [true; 9],
             triggered_config,
             continuous_config,
             capture_mode: mode,
@@ -200,8 +202,34 @@ impl FleaScopeDevice {
         self.signal_config_change();
     }
 
-    pub fn set_enabled_channels(&mut self, enabled: [bool; 10]) {
-        self.enabled_channels = enabled;
+    pub fn is_analog_enabled(&self) -> bool {
+        self.analog_enabled
+    }
+
+    pub fn set_analog_enabled(&mut self, enabled: bool) {
+        self.analog_enabled = enabled;
+    }
+
+    /// Whether digital channel `D{ch}` is shown.
+    pub fn is_digital_enabled(&self, ch: usize) -> bool {
+        self.digital_enabled[ch]
+    }
+
+    /// Shows or hides digital channel `D{ch}`.
+    pub fn set_digital_enabled(&mut self, ch: usize, enabled: bool) {
+        self.digital_enabled[ch] = enabled;
+    }
+
+    pub fn any_digital_enabled(&self) -> bool {
+        self.digital_enabled.contains(&true)
+    }
+
+    pub fn all_digital_enabled(&self) -> bool {
+        !self.digital_enabled.contains(&false)
+    }
+
+    pub fn set_all_digital_enabled(&mut self, enabled: bool) {
+        self.digital_enabled = [enabled; 9];
     }
 
     pub fn set_time_frame(&mut self, time_frame: f64) {
