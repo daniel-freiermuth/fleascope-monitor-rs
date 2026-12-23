@@ -68,8 +68,24 @@ pub fn port_attached(port: &str) -> bool {
     }
 }
 
+/// Samples read from a continuous stream, as the plot receives them.
+#[derive(Clone)]
+pub struct ContinuousBatch {
+    pub samples: Arc<[f64]>,
+    /// First batch of a newly started stream: it does not continue the samples before it.
+    pub starts_stream: bool,
+}
+
 /// Hands a continuous-stream batch to the plot without blocking the stream.
-pub fn send_continuous_batch(tx: &tokio::sync::broadcast::Sender<Arc<[f64]>>, batch: Arc<[f64]>) {
+pub fn send_continuous_batch(
+    tx: &tokio::sync::broadcast::Sender<ContinuousBatch>,
+    samples: Arc<[f64]>,
+    starts_stream: bool,
+) {
+    let batch = ContinuousBatch {
+        samples,
+        starts_stream,
+    };
     if tx.send(batch).is_err() {
         tracing::warn!("Failed to send batch - receiver has been dropped");
     }
@@ -131,7 +147,7 @@ pub struct FleaWorker {
     pub waveform_rx: tokio::sync::watch::Receiver<WaveformConfig>,
     pub x1: FleaProbe,
     pub x10: FleaProbe,
-    pub batch_tx: tokio::sync::broadcast::Sender<Arc<[f64]>>,
+    pub batch_tx: tokio::sync::broadcast::Sender<ContinuousBatch>,
     /// Digital-stream samples with the channel mask they were decoded with and the
     /// sample interval they were streamed at.
     pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>,
@@ -668,6 +684,8 @@ impl FleaWorker {
             }
         };
         let mut start_time = Instant::now();
+        // The plot must not join this stream's samples to an earlier stream's.
+        let mut starts_stream = true;
         // let mut total_samples = 0u32;
         loop {
             let read_result = {
@@ -685,7 +703,8 @@ impl FleaWorker {
                     match batch_result {
                         Ok(batch) => {
                             profiling::scope!("send_batch_channel");
-                            send_continuous_batch(&self.batch_tx, batch);
+                            send_continuous_batch(&self.batch_tx, batch, starts_stream);
+                            starts_stream = false;
                         }
                         Err(e) => {
                             tracing::error!("Failed to calibrate streamed batch: {}", e);
@@ -1008,6 +1027,9 @@ mod tests {
         trigger_never_fires: bool,
         /// Leave a continuous `stream` silent until CTRL-C, like a stalled stream.
         stream_stays_silent: bool,
+        /// Send 512 zero samples per poll while a continuous `stream` runs; the stream
+        /// ends on CTRL-C with the prompt, like the firmware.
+        streams_samples: bool,
     }
 
     #[cfg(unix)]
@@ -1018,6 +1040,7 @@ mod tests {
                 digital_packets: None,
                 trigger_never_fires: false,
                 stream_stays_silent: false,
+                streams_samples: false,
             }
         }
     }
@@ -1043,7 +1066,7 @@ mod tests {
             use std::io::{ErrorKind, Read as _, Write as _};
 
             let (mut master, slave) = serialport::TTYPort::pair().unwrap();
-            if firmware.digital_packets.is_some() {
+            if firmware.digital_packets.is_some() || firmware.streams_samples {
                 // Poll often enough to stream packets at a steady pace.
                 master.set_timeout(Duration::from_millis(5)).unwrap();
             }
@@ -1053,9 +1076,11 @@ mod tests {
                 let plugged = plugged.clone();
                 let received = received.clone();
                 move || {
+                    let samples = [vec![0u8; 1024]];
                     let mut buf = [0u8; 256];
                     let mut line = Vec::new();
                     let mut streaming = false;
+                    let mut packets: &[Vec<u8>] = &[];
                     let mut capturing = false;
                     let mut next_packet = 0;
                     while plugged.load(Ordering::SeqCst) {
@@ -1084,6 +1109,16 @@ mod tests {
                                                 && command.starts_with(b"digital_stream ")
                                             {
                                                 streaming = true;
+                                                packets = firmware
+                                                    .digital_packets
+                                                    .as_deref()
+                                                    .unwrap_or_default();
+                                                next_packet = 0;
+                                            } else if firmware.streams_samples
+                                                && command == b"stream"
+                                            {
+                                                streaming = true;
+                                                packets = &samples;
                                                 next_packet = 0;
                                             } else if (firmware.trigger_never_fires
                                                 && command.starts_with(b"scope "))
@@ -1103,7 +1138,6 @@ mod tests {
                             Err(e) if e.kind() == ErrorKind::TimedOut => {}
                             Err(e) => return Err(e),
                         }
-                        let packets = firmware.digital_packets.as_deref().unwrap_or_default();
                         if streaming && !packets.is_empty() {
                             match master.write_all(&packets[next_packet % packets.len()]) {
                                 // The worker is not reading right now; skip this packet.
@@ -1975,6 +2009,74 @@ mod tests {
             .await
             .expect("worker must stop once the device is removed")
             .expect("worker must not panic");
+    }
+
+    /// A restarted continuous stream does not continue the samples of the stream
+    /// before it, so the plot must not join them into one line across the stop.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restarted_continuous_stream_starts_a_new_plot_run() {
+        let (mut worker, _status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        let (batch_tx, mut batch_rx) = tokio::sync::broadcast::channel(4096);
+        worker.batch_tx = batch_tx;
+        worker.x1.set_calibration(0.0, 1000.0);
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            streams_samples: true,
+            ..FakeFirmware::default()
+        });
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+        let mut plot = crate::plot_area::ContinuousBuffer::new(51_436);
+        let segments = |plot: &crate::plot_area::ContinuousBuffer| {
+            plot.get_data_in_window(10.0, false, 100_000).len()
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while batch_rx.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stream must start");
+        plot.drain_batches(&mut batch_rx);
+        assert_eq!(segments(&plot), 1);
+
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Continuous,
+            })
+            .unwrap();
+        assert!(
+            device
+                .wait_until_written(|w| w.ends_with("stream\n\u{3}stream\n"))
+                .await,
+            "a config change must stop the stream and restart it: {:?}",
+            device.written()
+        );
+        // Everything the stopped stream sent, then at least one batch of the new one.
+        plot.drain_batches(&mut batch_rx);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while batch_rx.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the restarted stream must send samples");
+        plot.drain_batches(&mut batch_rx);
+        assert_eq!(
+            segments(&plot),
+            2,
+            "the samples before and after the restart must be separate lines"
+        );
+
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+        device.remove_after_worker_closed_port();
     }
 
     /// Unplugging mid-stream is a read error other than a timeout: the scope is
