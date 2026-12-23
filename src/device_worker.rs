@@ -57,8 +57,9 @@ pub struct FleaWorker {
     pub x1: FleaProbe,
     pub x10: FleaProbe,
     pub batch_tx: tokio::sync::broadcast::Sender<Arc<[f64]>>,
-    /// Digital-stream samples with the channel mask they were decoded with.
-    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, Vec<u16>)>,
+    /// Digital-stream samples with the channel mask they were decoded with and the
+    /// sample interval they were streamed at.
+    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>,
     /// Whether the device is still attached. Nothing touches the port while paused, and
     /// every fleascope-rs call on an unplugged port panics, so the pause polls this.
     pub device_present: Box<dyn Fn() -> bool + Send + Sync>,
@@ -650,7 +651,11 @@ impl FleaWorker {
                     self.mark_connected();
                     {
                         profiling::scope!("send_digital_batch_channel");
-                        match self.digital_batch_tx.try_send((channel_mask, bitmasks)) {
+                        match self.digital_batch_tx.try_send((
+                            channel_mask,
+                            us_per_sample,
+                            bitmasks,
+                        )) {
                             Ok(()) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                 tracing::debug!(
@@ -1505,11 +1510,12 @@ mod tests {
                 .unwrap();
             batches.push(batch);
         }
-        let [none, ch0, ch2] = streamed_batches().map(|batch| (DIGITAL_MASK, batch));
+        let [none, ch0, ch2] =
+            streamed_batches().map(|batch| (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, batch));
         assert_eq!(
             batches,
             [none.clone(), ch0.clone(), ch2.clone(), none, ch0, ch2],
-            "batches arrive in order, tagged with the stream's channel mask"
+            "batches arrive in order, tagged with the stream's channel mask and sample interval"
         );
         assert!(
             status_rx.borrow().connected,
@@ -1608,7 +1614,7 @@ mod tests {
             let [none, ..] = streamed_batches();
             assert_eq!(
                 digital_rx.try_recv().unwrap(),
-                (DIGITAL_MASK, none),
+                (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, none),
                 "first batch is kept"
             );
             tokio::time::timeout(Duration::from_secs(2), digital_rx.recv())

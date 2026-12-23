@@ -252,7 +252,7 @@ impl DigitalStreamBuffer {
         }
     }
 
-    pub fn set_configured_us_per_sample(&mut self, us: u32) {
+    fn set_configured_us_per_sample(&mut self, us: u32) {
         let configured = (us > 0).then(|| 1_000_000.0 / f64::from(us));
         if configured != self.configured_rate_hz {
             // The stream restarts at the new rate; the old estimate no longer applies.
@@ -284,10 +284,13 @@ impl DigitalStreamBuffer {
     }
 
     /// Append samples decoded with `channel_mask`; bits outside it are 0, not measured lows.
-    pub fn add_batch(&mut self, channel_mask: u16, batch: &[u16]) {
+    /// `us_per_sample` is the interval the batch was streamed at, so batches queued
+    /// before a rate change keep their own spacing.
+    pub fn add_batch(&mut self, channel_mask: u16, us_per_sample: u32, batch: &[u16]) {
         if batch.is_empty() {
             return;
         }
+        self.set_configured_us_per_sample(us_per_sample);
         self.expire_idle_rate();
         self.last_batch = Some(Instant::now());
         self.rate_samples += batch.len() as u64;
@@ -634,13 +637,11 @@ impl PlotArea {
                     .or_insert_with(DigitalStreamBuffer::new);
 
                 let window_s = device.get_digital_stream_buffer_window_s();
-                // Sync rate and window before draining so step is correct for
-                // this frame's batches.
-                buffer.set_configured_us_per_sample(device.get_digital_stream_sample_interval_us());
+                // Sync window before draining so step is correct for this frame's batches.
                 buffer.set_window_s(window_s);
 
-                while let Ok((channel_mask, batch)) = device.digital_batch_rx.try_recv() {
-                    buffer.add_batch(channel_mask, &batch);
+                while let Ok((channel_mask, us, batch)) = device.digital_batch_rx.try_recv() {
+                    buffer.add_batch(channel_mask, us, &batch);
                 }
                 buffer.cleanup(window_s * 2.0);
                 buffer.expire_idle_rate();
@@ -827,11 +828,10 @@ mod tests {
     fn digital_decimation_keeps_single_sample_pulse() {
         // 100 kHz over 1 s: 48 samples per bin, fed in 56-sample packets.
         let mut buf = DigitalStreamBuffer::new();
-        buf.set_configured_us_per_sample(10);
         let mut samples = vec![0u16; 560];
         samples[200] = 0b1; // one-sample pulse on D0, inside the 5th bin
         for packet in samples.chunks(56) {
-            buf.add_batch(0x1ff, packet);
+            buf.add_batch(0x1ff, 10, packet);
         }
 
         let (times, d0) = single_segment(&buf, 0);
@@ -848,13 +848,12 @@ mod tests {
     fn channel_added_to_mask_has_no_history_before_it_was_sampled() {
         // 100 kHz; D1 is high throughout. 0.5 s streamed with mask 0x001, then 0.5 s with 0x003.
         let mut buf = DigitalStreamBuffer::new();
-        buf.set_configured_us_per_sample(10);
         for _ in 0..50_000 / 56 {
-            buf.add_batch(0x001, &[0x001; 56]);
+            buf.add_batch(0x001, 10, &[0x001; 56]);
         }
         let restart = buf.last_t;
         for _ in 0..50_000 / 56 {
-            buf.add_batch(0x003, &[0x003; 56]);
+            buf.add_batch(0x003, 10, &[0x003; 56]);
         }
 
         let (times, d1) = single_segment(&buf, 1);
@@ -871,9 +870,9 @@ mod tests {
         assert!(d0_times.first().is_some_and(|&t| t + cutoff < restart));
     }
 
-    fn feed(buf: &mut DigitalStreamBuffer, channel_mask: u16, samples: &[u16]) {
+    fn feed(buf: &mut DigitalStreamBuffer, channel_mask: u16, us_per_sample: u32, samples: &[u16]) {
         for packet in samples.chunks(56) {
-            buf.add_batch(channel_mask, packet);
+            buf.add_batch(channel_mask, us_per_sample, packet);
         }
     }
 
@@ -881,12 +880,11 @@ mod tests {
     /// re-added with `after_readd`. Returns the buffer and the removal and re-add times.
     fn d1_removed_and_readded(after_readd: &[u16]) -> (DigitalStreamBuffer, f64, f64) {
         let mut buf = DigitalStreamBuffer::new();
-        buf.set_configured_us_per_sample(10);
-        feed(&mut buf, 0x003, &vec![0x003; 30_000]);
+        feed(&mut buf, 0x003, 10, &vec![0x003; 30_000]);
         let removed = buf.last_t;
-        feed(&mut buf, 0x001, &vec![0x001; 40_000]);
+        feed(&mut buf, 0x001, 10, &vec![0x001; 40_000]);
         let readded = buf.last_t;
-        feed(&mut buf, 0x003, after_readd);
+        feed(&mut buf, 0x003, 10, after_readd);
         (buf, removed, readded)
     }
 
@@ -930,10 +928,32 @@ mod tests {
     #[test]
     fn free_run_digital_samples_wait_for_a_measured_rate() {
         let mut buf = DigitalStreamBuffer::new();
-        buf.set_configured_us_per_sample(0);
-        buf.add_batch(0x1ff, &[0b1; 56]);
+        buf.add_batch(0x1ff, 0, &[0b1; 56]);
 
         assert!(buf.sample_rate_hz == 0.0, "no rate is known yet");
         assert_eq!(buf.get_channel_segments(0, 1.0), []);
+    }
+
+    #[test]
+    fn packets_queued_before_a_rate_change_keep_their_own_sample_interval() {
+        // 100 kHz stream; the slider moves to 8738 us while 5 packets are still queued,
+        // then the restarted stream delivers one packet at the new interval.
+        let mut buf = DigitalStreamBuffer::new();
+        feed(&mut buf, 0x1ff, 10, &[0b1; 30 * 56]);
+        let before = buf.last_t;
+        feed(&mut buf, 0x1ff, 10, &[0; 5 * 56]);
+
+        let advanced = buf.last_t - before;
+        assert!(
+            (advanced - 280e-5).abs() < 1e-9,
+            "280 samples at 10 us advanced the time axis by {advanced} s"
+        );
+        let before = buf.last_t;
+        feed(&mut buf, 0x1ff, 8738, &[0; 56]);
+        let advanced = buf.last_t - before;
+        assert!(
+            (advanced - 56.0 * 8738e-6).abs() < 1e-9,
+            "56 samples at 8738 us advanced the time axis by {advanced} s"
+        );
     }
 }
