@@ -409,7 +409,7 @@ impl ControlPanel {
                 .show(ui, |ui| {
                     // Row 1: Analog channel with larger toggle
                     ui.label(RichText::new("ANALOG").size(8.0).color(Color32::LIGHT_GRAY));
-                    let mut analog_enabled = device.enabled_channels[0];
+                    let analog_enabled = device.is_analog_enabled();
                     if ui
                         .add_sized(
                             [30.0, 20.0],
@@ -425,10 +425,7 @@ impl ControlPanel {
                         )
                         .clicked()
                     {
-                        analog_enabled = !analog_enabled;
-                        let mut new_channels = device.enabled_channels;
-                        new_channels[0] = analog_enabled;
-                        device.set_enabled_channels(new_channels);
+                        device.set_analog_enabled(!analog_enabled);
                     }
 
                     // Add probe multiplier controls
@@ -475,7 +472,7 @@ impl ControlPanel {
                     // Row 3: Digital channel toggles D0-D3
                     ui.label(""); // Empty label instead of add_space
                     for ch in 0..4 {
-                        let mut enabled = device.enabled_channels[ch + 1];
+                        let enabled = device.is_digital_enabled(ch);
                         if ui
                             .add_sized(
                                 [15.0, 15.0],
@@ -489,15 +486,12 @@ impl ControlPanel {
                             )
                             .clicked()
                         {
-                            enabled = !enabled;
-                            let mut new_channels = device.enabled_channels;
-                            new_channels[ch + 1] = enabled;
-                            device.set_enabled_channels(new_channels);
+                            device.set_digital_enabled(ch, !enabled);
                         }
                     }
 
                     // All digital toggle
-                    let all_digital_on = device.enabled_channels[1..].iter().all(|&x| x);
+                    let all_digital_on = device.all_digital_enabled();
                     if ui
                         .add_sized(
                             [20.0, 15.0],
@@ -513,19 +507,14 @@ impl ControlPanel {
                         )
                         .clicked()
                     {
-                        let mut new_channels = device.enabled_channels;
-                        let new_state = !all_digital_on;
-                        for ch in new_channels.iter_mut().skip(1) {
-                            *ch = new_state;
-                        }
-                        device.set_enabled_channels(new_channels);
+                        device.set_all_digital_enabled(!all_digital_on);
                     }
                     ui.end_row();
 
                     // Row 4: Digital channel toggles D4-D8
                     ui.label(""); // Empty label instead of add_space
                     for ch in 4..8 {
-                        let mut enabled = device.enabled_channels[ch + 1];
+                        let enabled = device.is_digital_enabled(ch);
                         if ui
                             .add_sized(
                                 [15.0, 15.0],
@@ -539,15 +528,12 @@ impl ControlPanel {
                             )
                             .clicked()
                         {
-                            enabled = !enabled;
-                            let mut new_channels = device.enabled_channels;
-                            new_channels[ch + 1] = enabled;
-                            device.set_enabled_channels(new_channels);
+                            device.set_digital_enabled(ch, !enabled);
                         }
                     }
 
                     // D8 channel
-                    let mut enabled_d8 = device.enabled_channels[9];
+                    let enabled_d8 = device.is_digital_enabled(8);
                     if ui
                         .add_sized(
                             [15.0, 15.0],
@@ -559,10 +545,7 @@ impl ControlPanel {
                         )
                         .clicked()
                     {
-                        enabled_d8 = !enabled_d8;
-                        let mut new_channels = device.enabled_channels;
-                        new_channels[9] = enabled_d8;
-                        device.set_enabled_channels(new_channels);
+                        device.set_digital_enabled(8, !enabled_d8);
                     }
 
                     ui.label(""); // Empty label instead of add_space

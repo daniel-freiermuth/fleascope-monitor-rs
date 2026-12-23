@@ -461,7 +461,7 @@ impl PlotArea {
                         });
 
                         // Analog Channel Plot (not available in Digital Stream mode)
-                        if device.enabled_channels[0]
+                        if device.is_analog_enabled()
                             && device.get_capture_mode() != CaptureModeFlat::DigitalStream
                         {
                             ui.label(RichText::new("Analog Channel (12-bit)").strong());
@@ -469,9 +469,7 @@ impl PlotArea {
                         }
 
                         // Digital Channels Plot
-                        let enabled_digital =
-                            device.enabled_channels[1..].iter().any(|&enabled| enabled);
-                        if enabled_digital
+                        if device.any_digital_enabled()
                             || device.get_capture_mode() == CaptureModeFlat::DigitalStream
                         {
                             let label =
@@ -640,7 +638,7 @@ impl PlotArea {
 
                 plot.show(ui, |plot_ui| {
                     for ch in 0..9 {
-                        if !device.enabled_channels[ch + 1] {
+                        if !device.is_digital_enabled(ch) {
                             continue;
                         }
                         let (x_data, y_data) = data.get_digital_channel_data(ch);
@@ -707,6 +705,8 @@ impl PlotArea {
     fn get_digital_stream_data(device: &mut FleaScopeDevice) -> Option<Vec<Vec<Segment>>> {
         let window_s = device.get_digital_stream_buffer_window_s();
         let mask = device.get_digital_stream_channel_mask();
+        let shown: [bool; 9] =
+            std::array::from_fn(|ch| (mask >> ch) & 1 != 0 && device.is_digital_enabled(ch));
         let buffer = &mut device.digital_stream_buffer;
         // Sync window before draining so step is correct for this frame's batches.
         buffer.set_window_s(window_s);
@@ -717,15 +717,14 @@ impl PlotArea {
         buffer.cleanup(window_s * 2.0);
         buffer.expire_idle_rate();
 
-        let has_data = (0..9).any(|ch| (mask >> ch) & 1 != 0 && device.enabled_channels[ch + 1]);
-        if !has_data {
+        if !shown.contains(&true) {
             return None;
         }
 
         Some(
             (0..9)
                 .map(|ch| {
-                    if (mask >> ch) & 1 == 0 || !device.enabled_channels[ch + 1] {
+                    if !shown[ch] {
                         return Vec::new();
                     }
                     buffer.get_channel_segments(ch, window_s)
@@ -1196,7 +1195,7 @@ mod tests {
     fn digital_stream_plot_shows_only_selected_and_enabled_channels() {
         // D0-D3 still arrive (queued before D3 was deselected); D2 is switched off.
         let (mut device, tx) = digital_stream_device(0x007);
-        device.enabled_channels[1 + 2] = false;
+        device.set_digital_enabled(2, false);
         stream(&tx, 0x00f, &[0x00f; 5600]);
 
         let channels =
@@ -1215,7 +1214,7 @@ mod tests {
     #[test]
     fn digital_stream_plot_has_nothing_to_draw_without_a_selected_enabled_channel() {
         let (mut device, tx) = digital_stream_device(0x001);
-        device.enabled_channels[1] = false;
+        device.set_digital_enabled(0, false);
         stream(&tx, 0x001, &[0x001; 560]);
         assert!(PlotArea::get_digital_stream_data(&mut device).is_none());
 
