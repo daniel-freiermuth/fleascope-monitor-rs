@@ -440,15 +440,7 @@ impl PlotArea {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(format!("📡 {}", device.name));
-                                    let status_color = Color32::GREEN; // Default to green
-                                                                       /*
-                                                                       let status_color = if device.is_connected() {
-                                                                           Color32::GREEN
-                                                                       } else {
-                                                                           Color32::RED
-                                                                       };
-                                                                       */
-                                    ui.colored_label(status_color, "●");
+                                    ui.colored_label(Color32::GREEN, "●");
                                 },
                             );
                         });
