@@ -179,10 +179,6 @@ impl FleaScopeDevice {
         self.probe_multiplier
     }
 
-    pub fn get_mut_trigger_time_handle(&mut self) -> &mut f64 {
-        &mut self.triggered_config.time_frame
-    }
-
     pub fn get_mut_buffer_time_handle(&mut self) -> &mut f64 {
         &mut self.continuous_config.buffer_time
     }

@@ -1293,26 +1293,24 @@ impl ControlPanel {
 
                     ui.add_space(10.0);
 
+                    let mut time_frame = device.get_triggered_config().time_frame;
                     let time_response = ui.add(
-                        egui::Slider::new(
-                            &mut *device.get_mut_trigger_time_handle(),
-                            MIN_TIME_FRAME..=MAX_TIME_FRAME,
-                        )
-                        .logarithmic(true)
-                        .suffix(" s")
-                        .custom_formatter(|n, _| {
-                            if n >= 1.0 {
-                                format!("{n:.2}s")
-                            } else if n >= 0.001 {
-                                format!("{:.0}ms", n * 1000.0)
-                            } else {
-                                format!("{:.0}μs", n * 1_000_000.0)
-                            }
-                        }),
+                        egui::Slider::new(&mut time_frame, MIN_TIME_FRAME..=MAX_TIME_FRAME)
+                            .logarithmic(true)
+                            .suffix(" s")
+                            .custom_formatter(|n, _| {
+                                if n >= 1.0 {
+                                    format!("{n:.2}s")
+                                } else if n >= 0.001 {
+                                    format!("{:.0}ms", n * 1000.0)
+                                } else {
+                                    format!("{:.0}μs", n * 1_000_000.0)
+                                }
+                            }),
                     );
 
                     if time_response.changed() {
-                        device.set_capture_mode(CaptureModeFlat::Triggered);
+                        device.set_time_frame(time_frame);
                     }
                 });
             }
