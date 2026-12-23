@@ -357,6 +357,44 @@ mod tests {
     }
 
     #[test]
+    fn analog_channel_visibility_toggles() {
+        let (mut device, _config_rx) = device_in(CaptureMode::Continuous {});
+        assert!(device.is_analog_enabled());
+        device.set_analog_enabled(false);
+        assert!(!device.is_analog_enabled());
+        device.set_analog_enabled(true);
+        assert!(device.is_analog_enabled());
+    }
+
+    #[test]
+    fn digital_channel_visibility_is_tracked_per_channel() {
+        let (mut device, _config_rx) = device_in(CaptureMode::Continuous {});
+        assert!(device.all_digital_enabled());
+        assert!(device.any_digital_enabled());
+
+        // Hiding one channel leaves the others, and the analog channel, shown.
+        device.set_digital_enabled(3, false);
+        assert!(!device.is_digital_enabled(3));
+        assert!(device.is_digital_enabled(2) && device.is_digital_enabled(4));
+        assert!(device.is_analog_enabled());
+        assert!(!device.all_digital_enabled());
+        assert!(device.any_digital_enabled());
+
+        device.set_all_digital_enabled(false);
+        assert!(!device.any_digital_enabled());
+        assert!(!device.all_digital_enabled());
+
+        // A single shown channel (the last one, D8) counts as "any".
+        device.set_digital_enabled(8, true);
+        assert!(device.any_digital_enabled());
+        assert!(!device.all_digital_enabled());
+
+        device.set_all_digital_enabled(true);
+        assert!(device.all_digital_enabled());
+        assert!((0..9).all(|ch| device.is_digital_enabled(ch)));
+    }
+
+    #[test]
     fn time_frame_restarts_only_triggered_captures() {
         for mode in [CaptureMode::Continuous {}, digital_stream()] {
             let (mut device, config_rx) = device_in(mode.clone());
