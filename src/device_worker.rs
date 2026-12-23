@@ -148,9 +148,10 @@ pub struct FleaWorker {
     pub x1: FleaProbe,
     pub x10: FleaProbe,
     pub batch_tx: tokio::sync::broadcast::Sender<ContinuousBatch>,
-    /// Digital-stream samples with the channel mask they were decoded with and the
-    /// sample interval they were streamed at.
-    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>,
+    /// Digital-stream samples with the channel mask they were decoded with, the
+    /// sample interval they were streamed at and how many samples of the same stream
+    /// were dropped right before them because the channel was full.
+    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, u32, usize, Vec<u16>)>,
     /// Whether the device is still attached. Nothing touches the port while paused, and
     /// every fleascope-rs call on an unplugged port panics, so the pause polls this.
     pub device_present: Box<dyn Fn() -> bool + Send + Sync>,
@@ -765,6 +766,7 @@ impl FleaWorker {
                     return Ok(self.report_refusal("digital stream", scope, e.into()).await);
                 }
             };
+        let mut lost_samples = 0;
         loop {
             let batch_result = {
                 profiling::scope!("read_digital_packet");
@@ -783,13 +785,16 @@ impl FleaWorker {
                         match self.digital_batch_tx.try_send((
                             channel_mask,
                             us_per_sample,
+                            lost_samples,
                             bitmasks,
                         )) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            Ok(()) => lost_samples = 0,
+                            Err(tokio::sync::mpsc::error::TrySendError::Full((.., bitmasks))) => {
                                 tracing::debug!(
                                     "Digital batch channel full - dropping batch (UI not draining fast enough)"
                                 );
+                                // The next batch sent tells the plot to leave a gap for these.
+                                lost_samples += bitmasks.len();
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 tracing::warn!("Failed to send digital batch - receiver dropped");
@@ -1670,7 +1675,7 @@ mod tests {
             batches.push(batch);
         }
         let [none, ch0, ch2] =
-            streamed_batches().map(|batch| (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, batch));
+            streamed_batches().map(|batch| (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, 0, batch));
         assert_eq!(
             batches,
             [none.clone(), ch0.clone(), ch2.clone(), none, ch0, ch2],
@@ -1918,13 +1923,18 @@ mod tests {
             let [none, ..] = streamed_batches();
             assert_eq!(
                 digital_rx.try_recv().unwrap(),
-                (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, none),
+                (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, 0, none),
                 "first batch is kept"
             );
-            tokio::time::timeout(Duration::from_secs(2), digital_rx.recv())
-                .await
-                .expect("a drained channel must receive batches again")
-                .unwrap();
+            let (.., lost_samples, _) =
+                tokio::time::timeout(Duration::from_secs(2), digital_rx.recv())
+                    .await
+                    .expect("a drained channel must receive batches again")
+                    .unwrap();
+            assert!(
+                lost_samples > 0 && lost_samples % 25 == 0,
+                "the next batch must count the dropped packets' samples: {lost_samples}"
+            );
         }
         assert!(status_rx.borrow().running);
         assert!(device.written().ends_with(DIGITAL_START));
