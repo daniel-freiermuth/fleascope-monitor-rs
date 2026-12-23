@@ -427,7 +427,7 @@ impl PlotArea {
 
         ui.separator();
 
-        self.drop_stale_continuous_buffers(device_manager.get_devices());
+        self.drop_stale_continuous_buffers(device_manager.get_devices_mut());
 
         // Use a more efficient scroll area that takes available space
         let available_height = ui.available_height();
@@ -500,9 +500,17 @@ impl PlotArea {
             });
     }
 
-    /// Drops the continuous buffers of devices that are gone or no longer streaming, so
-    /// the next stream starts on an empty plot instead of joining the old samples.
-    fn drop_stale_continuous_buffers(&mut self, devices: &[FleaScopeDevice]) {
+    /// Drops the continuous buffers of devices that are gone or no longer streaming, and
+    /// the batches still queued for the latter, so the next stream starts on an empty
+    /// plot instead of joining the old samples.
+    fn drop_stale_continuous_buffers(&mut self, devices: &mut [FleaScopeDevice]) {
+        for device in devices.iter_mut() {
+            if device.get_capture_mode() != CaptureModeFlat::Continuous
+                && !device.batch_rx.is_empty()
+            {
+                device.batch_rx = device.batch_rx.resubscribe();
+            }
+        }
         self.continuous_buffers.retain(|name, _| {
             devices.iter().any(|device| {
                 device.name == *name && device.get_capture_mode() == CaptureModeFlat::Continuous
@@ -904,6 +912,33 @@ mod tests {
         let mut plot = PlotArea::default();
         send_continuous_batch(&tx, Arc::new([1.0; 512]));
         assert!(frame(&mut plot, &mut devices)[0].contains(&1.0));
+
+        devices[0].set_capture_mode(CaptureModeFlat::Triggered);
+        frame(&mut plot, &mut devices);
+        devices[0].set_capture_mode(CaptureModeFlat::Continuous);
+        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        let values = frame(&mut plot, &mut devices).remove(0);
+
+        assert_ne!(values, [] as [f64; 0]);
+        assert!(
+            values.iter().all(|&v| (v - 5.0).abs() < f64::EPSILON),
+            "old stream drawn: {values:?}"
+        );
+    }
+
+    /// Batches still queued when the device left Continuous (sent after the plot last
+    /// drained, or never drained while the analog channel was off) belong to the old
+    /// stream and must not be drawn before the new one.
+    #[test]
+    fn batches_queued_before_triggered_capture_are_not_drawn() {
+        let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        let mut devices = [device];
+        let mut plot = PlotArea::default();
+        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        frame(&mut plot, &mut devices);
+        for _ in 0..200 {
+            send_continuous_batch(&tx, Arc::new([2.0; 512]));
+        }
 
         devices[0].set_capture_mode(CaptureModeFlat::Triggered);
         frame(&mut plot, &mut devices);
