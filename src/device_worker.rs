@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Error, Result};
+use anyhow::{Error, Result, anyhow};
 use arc_swap::ArcSwap;
 use fleascope_rs::flea_scope::CaptureConfigError;
 use fleascope_rs::{FleaProbe, IdleFleaScope, ProbeType, ReadStatus, ScopeReading};
@@ -653,7 +653,9 @@ impl FleaWorker {
                         match self.digital_batch_tx.try_send((channel_mask, bitmasks)) {
                             Ok(()) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::debug!("Digital batch channel full - dropping batch (UI not draining fast enough)");
+                                tracing::debug!(
+                                    "Digital batch channel full - dropping batch (UI not draining fast enough)"
+                                );
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 tracing::warn!("Failed to send digital batch - receiver dropped");

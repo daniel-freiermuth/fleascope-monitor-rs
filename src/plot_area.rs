@@ -903,10 +903,12 @@ mod tests {
             "D1 bridged across the 0.4 s it was not sampled"
         );
         assert!(segments[0].0.last().is_some_and(|&t| t + cutoff < removed));
-        assert!(segments[1]
-            .0
-            .first()
-            .is_some_and(|&t| t + cutoff >= readded));
+        assert!(
+            segments[1]
+                .0
+                .first()
+                .is_some_and(|&t| t + cutoff >= readded)
+        );
     }
 
     #[test]

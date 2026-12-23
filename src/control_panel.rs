@@ -1,6 +1,6 @@
 use crate::device::{
-    cycle_bitstate, waveform_to_icon, DeviceManager, Notification, MAX_DIGITAL_US_PER_SAMPLE,
-    MAX_TIME_FRAME, MIN_TIME_FRAME,
+    DeviceManager, MAX_DIGITAL_US_PER_SAMPLE, MAX_TIME_FRAME, MIN_TIME_FRAME, Notification,
+    cycle_bitstate, waveform_to_icon,
 };
 use crate::notifications::NotificationManager;
 use crate::worker_interface::{CaptureModeFlat, FleaScopeDevice};
