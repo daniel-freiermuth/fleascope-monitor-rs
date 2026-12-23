@@ -1,0 +1,35 @@
+# cargo-mutants configuration (https://mutants.rs/), used by `make mutants`
+# and .github/workflows/mutants.yml.
+
+# Same flags as the `cargo test --locked` CI job.
+additional_cargo_args = ["--locked"]
+
+# The pty-driven device_worker tests run on real timers (e.g. the 500 ms
+# PRESENCE_POLL_INTERVAL), so a mutant that merely slows the worker down must
+# not be reported as a timeout. The auto timeout is a multiple of the
+# unmutated test time (~2 s), which this raises to a floor.
+minimum_test_timeout = 20
+
+# Code whose only output is pixels is out of scope: it has no assertable
+# behaviour, so its mutants would survive on every UI pull request.
+# Anything with state, arithmetic on data, or a return value the rest of the
+# app acts on stays in scope.
+#
+# main.rs is only the eframe entry point and top-level panel layout.
+exclude_globs = ["src/main.rs"]
+exclude_re = [
+    # Dial painting and the dial/knob widgets; their pure helpers
+    # (pointer_to_normalized, pretty_print_number) stay in scope.
+    '\b(paint_dial|dial_widget|exponential_dial_widget)\b',
+    # Control panel layout: the rack, trigger, waveform and capture-mode panels.
+    '\bControlPanel::(ui|render_\w+)\b',
+    # Plot drawing; the buffers and the functions feeding them
+    # (get_analog_data, get_digital_stream_data) stay in scope.
+    '\bPlotArea::(ui|render_\w+)\b',
+    # Cosmetic colour/icon lookups.
+    '\bNotification::(get_color|get_icon)\b',
+    '\bwaveform_to_icon\b',
+    # Hardware-bound: connects by USB name enumeration, which no pty test can
+    # reach (the device_worker tests hand the worker an already-open pty).
+    '\bDeviceManager::add_device\b',
+]

@@ -1,5 +1,5 @@
 # FleaScope Live Oscilloscope Makefile
-.PHONY: build run clean release help dev-check watch fmt-check ci
+.PHONY: build run clean release help dev-check watch fmt-check ci mutants
 
 # Default target
 all: build
@@ -63,6 +63,19 @@ ci: fmt-check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked
 
+# Mutation-test the lines changed since the merge base with MUTANTS_BASE, committed or
+# not (untracked files are not in the diff), like .github/workflows/mutants.yml does for
+# a pull request. Settings and exclusions live in .cargo/mutants.toml; results go to
+# mutants.out/. Fails on any missed mutant or timeout.
+# Mutates the working tree while it runs (--in-place, to reuse target/): do not edit files
+# until it finishes. Requires cargo-mutants: cargo install --locked cargo-mutants@27.1.0
+MUTANTS_BASE ?= origin/master
+mutants:
+	@base=$$(git merge-base $(MUTANTS_BASE) HEAD) && diff=$$(mktemp) && \
+	git diff --relative $$base > $$diff && \
+	cargo mutants --no-shuffle --in-place --in-diff $$diff; \
+	status=$$?; rm -f $$diff; exit $$status
+
 # Install dependencies
 deps:
 	cargo fetch
@@ -84,5 +97,6 @@ help:
 	@echo "  fmt-check    - Check formatting without modifying files"
 	@echo "  lint         - Run clippy linter"
 	@echo "  ci           - Run the CI checks (fmt-check, clippy, test) locally"
+	@echo "  mutants      - Mutation-test lines changed since MUTANTS_BASE (default origin/master)"
 	@echo "  deps         - Install dependencies"
 	@echo "  help         - Show this help message"
