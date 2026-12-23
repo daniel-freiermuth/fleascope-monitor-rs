@@ -252,10 +252,11 @@ impl FleaWorker {
 
     async fn set_lost_connection(&mut self) {
         tracing::info!("Lost connection");
-        self.status_tx.send_replace(WorkerStatus {
-            running: false,
-            connected: false,
-            update_rate: 0.0,
+        // Keeps `last_read`: the data shown is as old as the last read.
+        self.status_tx.send_modify(|status| {
+            status.running = false;
+            status.connected = false;
+            status.update_rate = 0.0;
         });
         if let Err(e) = self
             .notify(Notification::Error(
@@ -295,12 +296,11 @@ impl FleaWorker {
         });
     }
 
-    /// A successful read proves the device is reachable.
-    fn mark_connected(&self) {
-        self.status_tx.send_if_modified(|status| {
-            let changed = !status.connected;
+    /// A successful read proves the device is reachable and is the newest data.
+    fn mark_read(&self) {
+        self.status_tx.send_modify(|status| {
             status.connected = true;
-            changed
+            status.last_read = Instant::now();
         });
     }
 
@@ -310,10 +310,10 @@ impl FleaWorker {
             Some(fleascope) => fleascope.teardown(),
             None => self.wait_for_removal().await,
         }
-        self.status_tx.send_replace(WorkerStatus {
-            running: false,
-            connected: false,
-            update_rate: 0.0,
+        self.status_tx.send_modify(|status| {
+            status.running = false;
+            status.connected = false;
+            status.update_rate = 0.0;
         });
         tracing::info!("FleaWorker stopped");
     }
@@ -536,7 +536,7 @@ impl FleaWorker {
         loop {
             match fleascope_for_read.try_get_result() {
                 Ok(ReadStatus::Done(scope, reading)) => {
-                    self.mark_connected();
+                    self.mark_read();
                     let data_copy = self.data.clone();
                     tokio::spawn(async move {
                         profiling::scope!("data_processing_pipeline");
@@ -698,7 +698,7 @@ impl FleaWorker {
 
             match read_result {
                 Ok(batch_result) => {
-                    self.mark_connected();
+                    self.mark_read();
                     self.count_read(rate);
                     match batch_result {
                         Ok(batch) => {
@@ -776,7 +776,7 @@ impl FleaWorker {
 
             match batch_result {
                 Ok(bitmasks) => {
-                    self.mark_connected();
+                    self.mark_read();
                     self.count_read(rate);
                     {
                         profiling::scope!("send_digital_batch_channel");
@@ -861,6 +861,7 @@ mod tests {
             running: true,
             connected: true,
             update_rate: 0.0,
+            last_read: Instant::now(),
         });
         let worker = FleaWorker {
             data: Arc::new(ArcSwap::new(Arc::new(DeviceData {
@@ -1759,6 +1760,45 @@ mod tests {
         assert!(
             device.written().ends_with(DIGITAL_START),
             "the rate must come from the running stream, not a restart: {:?}",
+            device.written()
+        );
+
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+        device.remove_after_worker_closed_port();
+    }
+
+    /// AGE in the control panel shows how old the data on screen is. A stream shows
+    /// its packets, not the triggered capture in `DeviceData`, so while it runs AGE must
+    /// stay as fresh as its packets instead of counting up from the worker's start.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn digital_stream_keeps_data_age_current_while_running() {
+        let (mut worker, status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        worker.digital_batch_tx = digital_tx;
+        let config = digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE);
+        ui.config_tx.send(config.clone()).unwrap();
+        let (panel, _panel_config_rx) =
+            crate::worker_interface::tests::device_on(config.mode, worker.data.clone(), status_rx);
+        let (device, scope) = FakeFleaScope::plug_in_with(streaming_firmware());
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        // The fake sends a packet every few ms; stream for longer than AGE may show.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let age = panel.data_age();
+        assert!(
+            age < Duration::from_secs(1),
+            "AGE of a running stream must follow its packets, shows {age:?}"
+        );
+        assert!(
+            device.written().ends_with(DIGITAL_START),
+            "the stream must have run the whole time: {:?}",
             device.written()
         );
 

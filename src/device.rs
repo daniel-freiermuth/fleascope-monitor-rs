@@ -68,6 +68,7 @@ impl DeviceManager {
             running: true,
             connected: true,
             update_rate: 0.0,
+            last_read: Instant::now(),
         });
 
         let data = Arc::new(ArcSwap::new(Arc::new(DeviceData {
@@ -181,6 +182,9 @@ pub struct WorkerStatus {
     pub running: bool,
     pub connected: bool,
     pub update_rate: f64,
+    /// When the worker last read data from the device. The AGE of a stream, whose
+    /// batches never reach [`DeviceData`].
+    pub last_read: Instant,
 }
 
 fn mean(data: &[f64]) -> Option<f64> {

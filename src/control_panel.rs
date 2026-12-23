@@ -760,9 +760,7 @@ impl ControlPanel {
                     .color(Color32::YELLOW),
             );
 
-            // Use ArcSwap load for data access
-            let data = device.data.load();
-            let update_age = data.last_update.elapsed().as_millis();
+            let update_age = device.data_age().as_millis();
 
             egui::Grid::new(format!("status_grid_{idx}"))
                 .num_columns(6)
