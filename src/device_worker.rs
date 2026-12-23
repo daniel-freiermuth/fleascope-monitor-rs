@@ -987,6 +987,8 @@ mod tests {
         digital_packets: Option<Vec<Vec<u8>>>,
         /// Leave `scope` captures unanswered until CTRL-C, like a trigger that never fires.
         trigger_never_fires: bool,
+        /// Leave a continuous `stream` silent until CTRL-C, like a stalled stream.
+        stream_stays_silent: bool,
     }
 
     #[cfg(unix)]
@@ -996,6 +998,7 @@ mod tests {
                 version: "3.1.0",
                 digital_packets: None,
                 trigger_never_fires: false,
+                stream_stays_silent: false,
             }
         }
     }
@@ -1063,8 +1066,10 @@ mod tests {
                                             {
                                                 streaming = true;
                                                 next_packet = 0;
-                                            } else if firmware.trigger_never_fires
-                                                && command.starts_with(b"scope ")
+                                            } else if (firmware.trigger_never_fires
+                                                && command.starts_with(b"scope "))
+                                                || (firmware.stream_stays_silent
+                                                    && command == b"stream")
                                             {
                                                 capturing = true;
                                             } else {
@@ -1908,6 +1913,47 @@ mod tests {
         assert!(
             device
                 .wait_until_written(|w| w.ends_with(&format!("{DIGITAL_START}\u{3}")))
+                .await,
+            "the timed-out stream must be stopped: {:?}",
+            device.written()
+        );
+        assert!(!status_rx.borrow().running);
+        assert_scope_kept(&mut ui).await;
+
+        device.unplug();
+        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+    }
+
+    /// Same for the continuous stream: a read timeout stops the stream and keeps the scope.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continuous_stream_read_timeout_keeps_scope() {
+        let (mut worker, mut status_rx) = test_worker();
+        let mut ui = attach_ui(&mut worker);
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            stream_stays_silent: true,
+            ..FakeFirmware::default()
+        });
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        wait_for_status(&mut status_rx, "a silent stream must time out", |status| {
+            !status.connected
+        })
+        .await;
+        let first = next_notification(&mut ui).await;
+        assert!(
+            first.starts_with("Error(Lost connection"),
+            "expected the lost-connection error, got {first}"
+        );
+        assert!(
+            device
+                .wait_until_written(|w| w.ends_with("stream\n\u{3}"))
                 .await,
             "the timed-out stream must be stopped: {:?}",
             device.written()
