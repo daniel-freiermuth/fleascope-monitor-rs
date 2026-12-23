@@ -1,18 +1,18 @@
 use crate::{
     device::DeviceManager,
+    device_worker::ContinuousBatch,
     worker_interface::{CaptureModeFlat, FleaScopeDevice},
 };
 use egui::{Color32, RichText};
 use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
 pub struct ContinuousBuffer {
     samples: VecDeque<f64>,
     /// Runs of consecutive samples in `samples`, oldest first. Batches lost while the
-    /// UI was not draining separate one run from the next.
+    /// UI was not draining, or a restart of the stream, separate one run from the next.
     runs: VecDeque<Run>,
     sample_rate_hz: u32,
     /// Samples received since creation; the global index of the next sample.
@@ -50,11 +50,14 @@ impl ContinuousBuffer {
         }
     }
 
-    pub fn add_batch(&mut self, batch: &[f64]) {
+    /// With `starts_stream`, `batch` begins a new run even right after the last one.
+    pub fn add_batch(&mut self, batch: &[f64], starts_stream: bool) {
         profiling::scope!("ContinuousBuffer::add_batch");
 
         match self.runs.back_mut() {
-            Some(run) if run.first_index + run.len as u64 == self.total_samples => {
+            Some(run)
+                if !starts_stream && run.first_index + run.len as u64 == self.total_samples =>
+            {
                 run.len += batch.len();
             }
             _ => self.runs.push_back(Run {
@@ -68,8 +71,9 @@ impl ContinuousBuffer {
 
     /// Appends every batch the worker has sent since the last frame. Batches the
     /// channel overwrote while the UI was not draining leave a gap in the time axis,
-    /// so the samples before it are not joined to the ones after it.
-    pub fn drain_batches(&mut self, rx: &mut tokio::sync::broadcast::Receiver<Arc<[f64]>>) {
+    /// so the samples before it are not joined to the ones after it. Neither is the
+    /// first batch of a restarted stream joined to the samples of the stream before it.
+    pub fn drain_batches(&mut self, rx: &mut tokio::sync::broadcast::Receiver<ContinuousBatch>) {
         use tokio::sync::broadcast::error::TryRecvError;
 
         let mut lost_batches = 0;
@@ -77,13 +81,13 @@ impl ContinuousBuffer {
             match rx.try_recv() {
                 Ok(batch) => {
                     profiling::scope!("add_single_batch");
-                    tracing::debug!("Received batch with {} points", batch.len());
+                    tracing::debug!("Received batch with {} points", batch.samples.len());
                     if lost_batches > 0 {
                         // The worker reads fixed-size batches, so the lost ones were this long too.
-                        self.total_samples += lost_batches * batch.len() as u64;
+                        self.total_samples += lost_batches * batch.samples.len() as u64;
                         lost_batches = 0;
                     }
-                    self.add_batch(&batch);
+                    self.add_batch(&batch.samples, batch.starts_stream);
                 }
                 Err(TryRecvError::Lagged(n)) => {
                     tracing::debug!("UI fell behind: {n} continuous batches were overwritten");
@@ -749,6 +753,7 @@ mod tests {
     use super::*;
     use crate::device::{CaptureMode, WaveformConfig};
     use crate::device_worker::send_continuous_batch;
+    use std::sync::Arc;
 
     /// After ~33 min of streaming at 1 MHz, absolute bin ids exceed `i32::MAX`
     /// for the smallest window; binning must still produce the window.
@@ -756,7 +761,7 @@ mod tests {
     fn bins_window_after_long_capture() {
         let mut buf = ContinuousBuffer::new(1_000_000);
         buf.total_samples = 2_000_000_000;
-        buf.add_batch(&[1.0; 1000]);
+        buf.add_batch(&[1.0; 1000], false);
 
         let mut segments = buf.get_data_in_window(0.001, false, 1500);
         assert_eq!(segments.len(), 1);
@@ -777,11 +782,11 @@ mod tests {
         let (tx, mut rx) = tokio::sync::broadcast::channel(4);
         let mut buf = ContinuousBuffer::new(1000);
         for _ in 0..5 {
-            send_continuous_batch(&tx, Arc::new([0.0; 10]));
+            send_continuous_batch(&tx, Arc::new([0.0; 10]), false);
             buf.drain_batches(&mut rx);
         }
         for i in 1..=6 {
-            send_continuous_batch(&tx, Arc::new([f64::from(i); 10]));
+            send_continuous_batch(&tx, Arc::new([f64::from(i); 10]), false);
         }
         // Six batches arrive during the stall; the channel holds four.
         buf.drain_batches(&mut rx);
@@ -806,9 +811,9 @@ mod tests {
     fn wrapped_run_is_split_at_the_wrap_point() {
         // 1 kHz, 1 s window ending at sample 1300: received 300..1100 and 1200..1300.
         let mut buf = ContinuousBuffer::new(1000);
-        buf.add_batch(&[0.0; 1100]);
+        buf.add_batch(&[0.0; 1100], false);
         buf.total_samples += 100;
-        buf.add_batch(&[1.0; 100]);
+        buf.add_batch(&[1.0; 100], false);
 
         let segments = buf.get_data_in_window(1.0, true, 1000);
         let spans: Vec<(f64, f64)> = segments
@@ -831,9 +836,9 @@ mod tests {
     #[test]
     fn cleanup_drops_runs_that_left_the_window() {
         let mut buf = ContinuousBuffer::new(1000);
-        buf.add_batch(&[0.0; 10]);
+        buf.add_batch(&[0.0; 10], false);
         buf.total_samples += 500;
-        buf.add_batch(&[1.0; 600]);
+        buf.add_batch(&[1.0; 600], false);
         buf.cleanup_old_batches(0.5);
 
         let segments = buf.get_data_in_window(0.5, false, 500);
@@ -847,7 +852,10 @@ mod tests {
     fn test_device(
         name: &str,
         mode: CaptureMode,
-    ) -> (FleaScopeDevice, tokio::sync::broadcast::Sender<Arc<[f64]>>) {
+    ) -> (
+        FleaScopeDevice,
+        tokio::sync::broadcast::Sender<ContinuousBatch>,
+    ) {
         let config = crate::device::CaptureConfig {
             probe_multiplier: fleascope_rs::ProbeType::X1,
             mode,
@@ -905,13 +913,13 @@ mod tests {
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
         let mut devices = [device];
         let mut plot = PlotArea::default();
-        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        send_continuous_batch(&tx, Arc::new([1.0; 512]), false);
         assert!(frame(&mut plot, &mut devices)[0].contains(&1.0));
 
         devices[0].set_capture_mode(CaptureModeFlat::Triggered);
         frame(&mut plot, &mut devices);
         devices[0].set_capture_mode(CaptureModeFlat::Continuous);
-        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        send_continuous_batch(&tx, Arc::new([5.0; 512]), false);
         let values = frame(&mut plot, &mut devices).remove(0);
 
         assert_ne!(values, [] as [f64; 0]);
@@ -929,16 +937,16 @@ mod tests {
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
         let mut devices = [device];
         let mut plot = PlotArea::default();
-        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        send_continuous_batch(&tx, Arc::new([1.0; 512]), false);
         frame(&mut plot, &mut devices);
         for _ in 0..200 {
-            send_continuous_batch(&tx, Arc::new([2.0; 512]));
+            send_continuous_batch(&tx, Arc::new([2.0; 512]), false);
         }
 
         devices[0].set_capture_mode(CaptureModeFlat::Triggered);
         frame(&mut plot, &mut devices);
         devices[0].set_capture_mode(CaptureModeFlat::Continuous);
-        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        send_continuous_batch(&tx, Arc::new([5.0; 512]), false);
         let values = frame(&mut plot, &mut devices).remove(0);
 
         assert_ne!(values, [] as [f64; 0]);
@@ -954,9 +962,9 @@ mod tests {
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
         let mut devices = [device];
         let mut plot = PlotArea::default();
-        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        send_continuous_batch(&tx, Arc::new([1.0; 512]), false);
         frame(&mut plot, &mut devices);
-        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        send_continuous_batch(&tx, Arc::new([5.0; 512]), false);
         let values = frame(&mut plot, &mut devices).remove(0);
 
         assert!(
@@ -972,14 +980,14 @@ mod tests {
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
         let (other, _other_tx) = test_device("other", CaptureMode::Continuous {});
         let mut plot = PlotArea::default();
-        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        send_continuous_batch(&tx, Arc::new([1.0; 512]), false);
         let mut devices = [device, other];
         frame(&mut plot, &mut devices);
         let [_, other] = devices;
         frame(&mut plot, &mut [other]);
 
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
-        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        send_continuous_batch(&tx, Arc::new([5.0; 512]), false);
         let values = frame(&mut plot, &mut [device]).remove(0);
 
         assert_ne!(values, [] as [f64; 0]);
@@ -994,7 +1002,7 @@ mod tests {
         // 1 kHz, 1 s window, 100 px: 10 samples per bin alternating 0/2.
         let mut buf = ContinuousBuffer::new(1000);
         let batch: Vec<f64> = (0..1000).map(|i| f64::from(i % 2) * 2.0).collect();
-        buf.add_batch(&batch);
+        buf.add_batch(&batch, false);
 
         let mut segments = buf.get_data_in_window(1.0, false, 100);
         assert_eq!(segments.len(), 1);
