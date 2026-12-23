@@ -10,8 +10,7 @@
 //! - **Dropping the UI handle is the shutdown signal.** `FleaScopeDevice` owns the
 //!   config and waveform watch senders. Once it is dropped those channels close, and the
 //!   worker stops at its next check ([`FleaWorker::ui_dropped`], or a closed channel in
-//!   `wait_for_removal`). An explicit `ControlCommand::Exit` stops it too; removal sends
-//!   both, since `FleaScopeDevice::stop` consumes the handle.
+//!   `wait_for_removal`); there is no separate stop command.
 //! - **`Err` from a capture handler means the connection is lost.** The handlers return
 //!   `Result<IdleFleaScope, ConnectionLost>`: recoverable failures (bad trigger, firmware
 //!   refusing a mode) are reported to the UI and hand the scope back as `Ok`. A
@@ -163,12 +162,12 @@ impl FleaWorker {
         }
     }
 
-    /// `Break` on a requested `Exit`; `Err` only when the command could not be handled.
+    /// Fails only when the command could not be handled.
     async fn handle_control_command(
         &mut self,
         command: ControlCommand,
         fleascope: &mut IdleFleaScope,
-    ) -> Result<ControlFlow<()>> {
+    ) -> Result<()> {
         tracing::info!("Handling control command: {:?}", command);
 
         match command {
@@ -198,10 +197,6 @@ impl FleaWorker {
                 };
                 self.notify(notification).await?;
             }
-            ControlCommand::Exit => {
-                tracing::info!("Exiting FleaWorker");
-                return Ok(ControlFlow::Break(()));
-            }
             ControlCommand::Pause => {
                 self.set_as_paused();
             }
@@ -209,21 +204,22 @@ impl FleaWorker {
                 self.set_as_running();
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
-    /// Handles `command`; `Break` when the worker must stop, whether requested or not.
+    /// Handles `command`; `Break` when the worker must stop.
     async fn dispatch_command(
         &mut self,
         command: ControlCommand,
         fleascope: &mut IdleFleaScope,
     ) -> ControlFlow<()> {
-        self.handle_control_command(command, fleascope)
-            .await
-            .unwrap_or_else(|e| {
+        match self.handle_control_command(command, fleascope).await {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => {
                 tracing::info!("FleaWorker stopping: {e:#}");
                 ControlFlow::Break(())
-            })
+            }
+        }
     }
 
     fn is_running(&self) -> bool {
@@ -362,8 +358,7 @@ impl FleaWorker {
                 };
                 // Nothing touched the port while paused, so this is the only way to notice an
                 // unplug before the next fleascope-rs call (RUN, calibration, teardown on
-                // Remove) panics on the dead port. A consumed `Exit` is fine: `stop()` also
-                // drops the device handle, which ends `wait_for_removal`.
+                // Remove) panics on the dead port.
                 if !(self.device_present)() {
                     tracing::error!("Device unplugged while paused");
                     self.set_lost_connection().await;
@@ -431,14 +426,14 @@ impl FleaWorker {
     }
 
     /// After a lost connection the scope is gone, but the UI can still send commands.
-    /// Keep the receivers alive and drain commands until the device is removed (`Exit`)
-    /// or its handle is dropped, so a calibration requested after the disconnect gets a
+    /// Keep the receivers alive and drain commands until the device is removed, i.e. its
+    /// handle is dropped, so a calibration requested after the disconnect gets a
     /// "Device disconnected" reply instead of a bare "channel closed" send error.
     async fn wait_for_removal(&mut self) {
         loop {
             tokio::select! {
                 command = self.control_rx.recv() => match command {
-                    None | Some(ControlCommand::Exit) => break,
+                    None => break,
                     Some(ControlCommand::Pause) => {}
                     Some(command) => {
                         tracing::warn!("Ignoring {command:?}: device disconnected");
@@ -926,7 +921,7 @@ mod tests {
     /// The worker must keep its receivers alive until the device is removed, answering
     /// commands it cannot serve with a "Device disconnected" notification.
     #[tokio::test]
-    async fn disconnected_worker_keeps_ui_channels_open_until_exit() {
+    async fn disconnected_worker_keeps_ui_channels_open_until_removed() {
         let (mut worker, status_rx) = test_worker();
         let (config_tx, config_change_rx) = watch::channel(CaptureConfig {
             probe_multiplier: ProbeType::X1,
@@ -962,15 +957,15 @@ mod tests {
         assert!(!status_rx.borrow().running);
         assert!(!task.is_finished());
 
-        control_tx.try_send(ControlCommand::Exit).unwrap();
+        drop((config_tx, waveform_tx, control_tx));
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
-            .expect("worker must stop on Exit")
+            .expect("worker must stop once the device is removed")
             .unwrap();
     }
 
-    /// The UI side of a worker, as `FleaScopeDevice` holds it. Dropping it after
-    /// sending `Exit` is what `DeviceManager::remove_device` does.
+    /// The UI side of a worker, as `FleaScopeDevice` holds it. Dropping it is what
+    /// `DeviceManager::remove_device` does.
     #[cfg(unix)]
     struct UiHandles {
         config_tx: watch::Sender<CaptureConfig>,
@@ -1202,7 +1197,6 @@ mod tests {
         .expect("paused worker must notice the unplug")
         .unwrap();
 
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1224,7 +1218,6 @@ mod tests {
         tokio::task::yield_now().await; // let the worker settle into its pause
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1304,7 +1297,6 @@ mod tests {
             "{name}: a later command must be rejected, got {second}"
         );
 
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         let joined = tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1374,7 +1366,6 @@ mod tests {
         assert!(status_rx.borrow().connected);
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1440,7 +1431,6 @@ mod tests {
         .await;
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1575,7 +1565,6 @@ mod tests {
         assert_scope_kept(&mut ui).await;
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1688,12 +1677,11 @@ mod tests {
             device.written()
         );
 
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        drop(ui);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("worker must stop on Exit")
+            .expect("worker must stop once the device is removed")
             .expect("worker must not panic");
-        drop(ui);
         device.remove_after_worker_closed_port();
     }
 
@@ -1740,12 +1728,11 @@ mod tests {
             device.written()
         );
 
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        drop(ui);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("worker must stop on Exit")
+            .expect("worker must stop once the device is removed")
             .expect("worker must not panic");
-        drop(ui);
         device.remove_after_worker_closed_port();
     }
 
@@ -1797,12 +1784,11 @@ mod tests {
             "no triggered capture completed, yet RATE shows {status:?}"
         );
 
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        drop(ui);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("worker must stop on Exit")
+            .expect("worker must stop once the device is removed")
             .expect("worker must not panic");
-        drop(ui);
         device.remove_after_worker_closed_port();
     }
 
@@ -1888,7 +1874,6 @@ mod tests {
         );
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1945,7 +1930,6 @@ mod tests {
         assert_scope_kept(&mut ui).await;
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -1986,7 +1970,6 @@ mod tests {
         assert_scope_kept(&mut ui).await;
 
         device.unplug();
-        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
         drop(ui);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
