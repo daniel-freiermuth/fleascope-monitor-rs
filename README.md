@@ -5,7 +5,7 @@ Design inspired by analog oscilloscope.
 
 
 ### Prerequisites
-- Rust 1.95+ (2021 edition; required by egui/eframe 0.37)
+- Rust 1.95+ (required by egui/eframe 0.38 and fleascope-rs 1.1)
 - Cargo
 
 ### Installation
