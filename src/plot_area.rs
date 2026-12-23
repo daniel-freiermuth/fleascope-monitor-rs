@@ -1129,6 +1129,39 @@ mod tests {
         assert!(d1[0] > 0.5 && d1[1] < 0.5, "falling edge drawn as rising");
     }
 
+    // Where the bins don't show which level a segment's first edge starts from, it
+    // keeps the LOW start it had before the direction was read from the next bin.
+
+    #[test]
+    fn first_edge_after_readd_starts_low_when_the_next_bin_toggles_too() {
+        // After the re-add D1 is high, low from sample 60 to 100, then high again:
+        // both the first and the second re-added bin toggle.
+        let mut after_readd = vec![0x003; 30_000];
+        after_readd[60..100].fill(0x001);
+        let (buf, _, _) = d1_removed_and_readded(&after_readd);
+
+        let segments = buf.get_channel_segments(1, 1.0);
+        let (times, d1) = &segments[1];
+
+        assert!((times[0] - times[1]).abs() < 1e-12, "edge in the first bin");
+        assert_eq!(d1[..2], [0.0, 1.0]);
+    }
+
+    #[test]
+    fn first_edge_after_readd_starts_low_when_the_next_bin_is_not_sampled() {
+        // D1 is re-added for 80 samples only (high, then low from sample 60) and
+        // removed again, so the segment is a single toggled bin.
+        let mut after_readd = vec![0x003; 80];
+        after_readd[60..].fill(0x001);
+        let (mut buf, _, _) = d1_removed_and_readded(&after_readd);
+        feed(&mut buf, 0x001, 10, &vec![0x001; 20_000]);
+
+        let segments = buf.get_channel_segments(1, 1.0);
+
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].1, [0.0, 1.0]);
+    }
+
     #[test]
     fn free_run_digital_samples_wait_for_a_measured_rate() {
         let mut buf = DigitalStreamBuffer::new();
