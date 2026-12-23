@@ -289,14 +289,16 @@ impl FleaScopeDevice {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::device::DeviceData;
     use std::time::Instant;
 
     /// A device in `mode`, with the receiver the worker watches for config changes.
-    fn device_in(mode: CaptureMode) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
+    pub(crate) fn device_in(
+        mode: CaptureMode,
+    ) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
         let initial_config = CaptureConfig {
             probe_multiplier: ProbeType::X1,
             mode,

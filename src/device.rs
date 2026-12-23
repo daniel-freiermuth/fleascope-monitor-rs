@@ -313,3 +313,39 @@ impl Default for WaveformConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::worker_interface::tests::device_in;
+
+    /// Removing a device is what stops its worker: the worker's config receiver must
+    /// see its sender closed, while other devices and their channels stay untouched.
+    #[test]
+    fn remove_device_drops_only_that_device() {
+        let (first, first_rx) = device_in(CaptureMode::Continuous);
+        let (second, second_rx) = device_in(CaptureMode::Continuous);
+        let mut manager = DeviceManager {
+            devices: vec![first, second],
+        };
+
+        manager.remove_device(2);
+        assert_eq!(manager.get_devices().len(), 2);
+
+        manager.remove_device(0);
+        assert_eq!(manager.get_devices().len(), 1);
+        assert!(
+            first_rx.has_changed().is_err(),
+            "removed worker must see its channel closed"
+        );
+        assert!(
+            second_rx.has_changed().is_ok(),
+            "remaining worker must keep its channel"
+        );
+
+        manager.remove_device(0);
+        assert!(manager.get_devices().is_empty());
+        assert!(second_rx.has_changed().is_err());
+    }
+}
