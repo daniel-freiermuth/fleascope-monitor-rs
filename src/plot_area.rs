@@ -347,10 +347,12 @@ impl DigitalStreamBuffer {
     pub fn get_channel_segments(&self, channel: usize, window_s: f64) -> Vec<(Vec<f64>, Vec<f64>)> {
         let cutoff = self.last_t - window_s;
         let level = |mask: u16| f64::from((mask >> channel) & 1);
+        let toggled = |bin: &DigitalBin| ((bin.all_high ^ bin.any_high) >> channel) & 1 == 1;
         let mut segments = Vec::new();
         let mut x = Vec::new();
         let mut y = Vec::new();
-        for bin in self.bins.iter().filter(|bin| bin.t >= cutoff) {
+        let mut bins = self.bins.iter().filter(|bin| bin.t >= cutoff).peekable();
+        while let Some(bin) = bins.next() {
             if (bin.sampled >> channel) & 1 == 0 {
                 if !x.is_empty() {
                     segments.push((std::mem::take(&mut x), std::mem::take(&mut y)));
@@ -359,14 +361,20 @@ impl DigitalStreamBuffer {
             }
             let t = bin.t - cutoff;
             let low = level(bin.all_high);
-            if ((bin.all_high ^ bin.any_high) >> channel) & 1 == 0 {
-                x.push(t);
-                y.push(low);
-            } else {
-                // Draw the edge starting from the level the line is already at.
-                let from = y.last().copied().unwrap_or(low);
+            if toggled(bin) {
+                // Draw the edge starting from the level the line is already at; at a
+                // segment start, from the opposite of the level the next bin settles at.
+                let from = y.last().copied().unwrap_or_else(|| match bins.peek() {
+                    Some(next) if (next.sampled >> channel) & 1 == 1 && !toggled(next) => {
+                        1.0 - level(next.all_high)
+                    }
+                    _ => low,
+                });
                 x.extend([t, t]);
                 y.extend([from, 1.0 - from]);
+            } else {
+                x.push(t);
+                y.push(low);
             }
         }
         if !x.is_empty() {
@@ -1103,6 +1111,22 @@ mod tests {
         assert!(times[0] + cutoff >= readded);
         assert!((times[0] - times[1]).abs() < 1e-12, "edge in the first bin");
         assert!(d1[0] < 0.5 && d1[1] > 0.5, "rising edge drawn as falling");
+    }
+
+    #[test]
+    fn falling_edge_right_after_readd_is_drawn_falling() {
+        // After the re-add D1 is high for 60 samples, then falls and stays low.
+        let mut after_readd = vec![0x001; 30_000];
+        after_readd[..60].fill(0x003);
+        let (buf, _, readded) = d1_removed_and_readded(&after_readd);
+        let cutoff = buf.last_t - 1.0;
+
+        let segments = buf.get_channel_segments(1, 1.0);
+        let (times, d1) = &segments[1];
+
+        assert!(times[0] + cutoff >= readded);
+        assert!((times[0] - times[1]).abs() < 1e-12, "edge in the first bin");
+        assert!(d1[0] > 0.5 && d1[1] < 0.5, "falling edge drawn as rising");
     }
 
     #[test]
