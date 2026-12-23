@@ -61,7 +61,7 @@ fmt-check:
 # clippy fails on any warning, including the pedantic group in Cargo.toml's [lints] tables.
 ci: fmt-check
 	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked
+	cargo nextest run --locked --profile ci
 
 # Mutation-test the lines changed since the merge base with MUTANTS_BASE, committed or
 # not (untracked files are not in the diff), like .github/workflows/mutants.yml does for

@@ -1,7 +1,7 @@
 # cargo-mutants configuration (https://mutants.rs/), used by `make mutants`
 # and .github/workflows/mutants.yml.
 
-# Same flags as the `cargo test --locked` CI job.
+# Same --locked flag as the cargo nextest CI job.
 additional_cargo_args = ["--locked"]
 
 # The pty-driven device_worker tests run on real timers (e.g. the 500 ms
