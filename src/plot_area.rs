@@ -953,14 +953,35 @@ mod tests {
         );
     }
 
-    /// A device removed and added again under the same name streams into a new plot.
+    /// A device that stays in Continuous keeps its stream from one frame to the next.
+    #[test]
+    fn continuous_plot_keeps_earlier_batches_across_frames() {
+        let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        let mut devices = [device];
+        let mut plot = PlotArea::default();
+        send_continuous_batch(&tx, Arc::new([1.0; 512]));
+        frame(&mut plot, &mut devices);
+        send_continuous_batch(&tx, Arc::new([5.0; 512]));
+        let values = frame(&mut plot, &mut devices).remove(0);
+
+        assert!(
+            values.contains(&1.0) && values.contains(&5.0),
+            "earlier batch not drawn: {values:?}"
+        );
+    }
+
+    /// A device removed and added again under the same name streams into a new plot,
+    /// also while another device keeps streaming.
     #[test]
     fn readded_device_does_not_inherit_the_removed_devices_stream() {
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
+        let (other, _other_tx) = test_device("other", CaptureMode::Continuous {});
         let mut plot = PlotArea::default();
         send_continuous_batch(&tx, Arc::new([1.0; 512]));
-        frame(&mut plot, &mut [device]);
-        frame(&mut plot, &mut []);
+        let mut devices = [device, other];
+        frame(&mut plot, &mut devices);
+        let [_, other] = devices;
+        frame(&mut plot, &mut [other]);
 
         let (device, tx) = test_device("scope", CaptureMode::Continuous {});
         send_continuous_batch(&tx, Arc::new([5.0; 512]));
