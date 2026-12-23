@@ -20,6 +20,7 @@ use crate::device::{
     MAX_TIME_FRAME, MIN_TIME_FRAME, Notification, TriggerConfig, TriggeredCaptureConfig,
     WaveformConfig, WorkerStatus,
 };
+use crate::plot_area::DigitalStreamBuffer;
 
 #[derive(Clone)]
 pub struct ContinuousCaptureConfig {
@@ -52,8 +53,8 @@ pub struct FleaScopeDevice {
     digital_stream_channel_mask: u16,
     digital_stream_sample_interval_us: u32,
     digital_stream_buffer_window_s: f64,
-    /// Live sample rate measured from batch arrival timing; updated by the plot area.
-    pub measured_digital_sample_rate_hz: f64,
+    /// Fed from `digital_batch_rx` by the plot area; also holds the live measured rate.
+    pub digital_stream_buffer: DigitalStreamBuffer,
     pub wrap: bool,
 }
 
@@ -92,7 +93,7 @@ impl FleaScopeDevice {
             digital_stream_channel_mask: 0x1ff, // all channels by default
             digital_stream_sample_interval_us: 10, // 100 ksps default
             digital_stream_buffer_window_s: 1.0, // 1 s window default
-            measured_digital_sample_rate_hz: 0.0,
+            digital_stream_buffer: DigitalStreamBuffer::new(),
             probe_multiplier: initial_config.probe_multiplier,
             waveform_config: initial_waveform,
             config_change_tx,

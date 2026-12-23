@@ -1434,7 +1434,7 @@ impl ControlPanel {
                 }
 
                 // Live measured rate (updated from batch timing in the plot area).
-                let hz = device.measured_digital_sample_rate_hz;
+                let hz = device.digital_stream_buffer.sample_rate_hz;
                 let rate_str = if hz <= 0.0 {
                     "—".to_string()
                 } else if hz >= 1_000_000.0 {

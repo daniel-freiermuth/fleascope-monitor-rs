@@ -381,7 +381,6 @@ pub struct PlotArea {
     colors: Vec<Color32>,
     show_grid: bool,
     continuous_buffers: std::collections::HashMap<String, ContinuousBuffer>,
-    digital_stream_buffers: std::collections::HashMap<String, DigitalStreamBuffer>,
     width: u32,
 }
 
@@ -406,7 +405,6 @@ impl Default for PlotArea {
             ],
             show_grid: true,
             continuous_buffers: std::collections::HashMap::new(),
-            digital_stream_buffers: std::collections::HashMap::new(),
             width: 1500,
         }
     }
@@ -663,7 +661,7 @@ impl PlotArea {
                 });
             }
             CaptureModeFlat::DigitalStream => {
-                let Some(channel_data) = self.get_digital_stream_data(device) else {
+                let Some(channel_data) = Self::get_digital_stream_data(device) else {
                     ui.label("No active channels");
                     return;
                 };
@@ -706,16 +704,10 @@ impl PlotArea {
     /// Feeds this frame's digital-stream batches into the device's buffer and returns,
     /// per channel D0-D8, one (times, levels) segment per sampled run; a channel that is
     /// not in the stream mask or not enabled gets none. `None` when no channel is both.
-    fn get_digital_stream_data(
-        &mut self,
-        device: &mut FleaScopeDevice,
-    ) -> Option<Vec<Vec<Segment>>> {
-        let buffer = self
-            .digital_stream_buffers
-            .entry(device.name.clone())
-            .or_insert_with(DigitalStreamBuffer::new);
-
+    fn get_digital_stream_data(device: &mut FleaScopeDevice) -> Option<Vec<Vec<Segment>>> {
         let window_s = device.get_digital_stream_buffer_window_s();
+        let mask = device.get_digital_stream_channel_mask();
+        let buffer = &mut device.digital_stream_buffer;
         // Sync window before draining so step is correct for this frame's batches.
         buffer.set_window_s(window_s);
 
@@ -725,10 +717,6 @@ impl PlotArea {
         buffer.cleanup(window_s * 2.0);
         buffer.expire_idle_rate();
 
-        // Propagate the live rate estimate so the control panel can display it.
-        device.measured_digital_sample_rate_hz = buffer.sample_rate_hz;
-
-        let mask = device.get_digital_stream_channel_mask();
         let has_data = (0..9).any(|ch| (mask >> ch) & 1 != 0 && device.enabled_channels[ch + 1]);
         if !has_data {
             return None;
@@ -1211,9 +1199,8 @@ mod tests {
         device.enabled_channels[1 + 2] = false;
         stream(&tx, 0x00f, &[0x00f; 5600]);
 
-        let channels = PlotArea::default()
-            .get_digital_stream_data(&mut device)
-            .expect("D0 and D1 are active");
+        let channels =
+            PlotArea::get_digital_stream_data(&mut device).expect("D0 and D1 are active");
 
         let drawn: Vec<bool> = channels
             .iter()
@@ -1230,33 +1217,24 @@ mod tests {
         let (mut device, tx) = digital_stream_device(0x001);
         device.enabled_channels[1] = false;
         stream(&tx, 0x001, &[0x001; 560]);
-        assert!(
-            PlotArea::default()
-                .get_digital_stream_data(&mut device)
-                .is_none()
-        );
+        assert!(PlotArea::get_digital_stream_data(&mut device).is_none());
 
         // A single selected channel above D0 is enough.
         let (mut device, tx) = digital_stream_device(0x002);
         stream(&tx, 0x002, &[0x002; 560]);
-        assert!(
-            PlotArea::default()
-                .get_digital_stream_data(&mut device)
-                .is_some()
-        );
+        assert!(PlotArea::get_digital_stream_data(&mut device).is_some());
     }
 
     #[test]
     fn digital_stream_keeps_twice_the_display_window_of_history() {
         // 2.5 s streamed into the default 1 s window.
         let (mut device, tx) = digital_stream_device(0x001);
-        let mut plot = PlotArea::default();
         for _ in 0..5 {
             stream(&tx, 0x001, &vec![0x001; 50_008]);
-            plot.get_digital_stream_data(&mut device);
+            PlotArea::get_digital_stream_data(&mut device);
         }
 
-        let buffer = &plot.digital_stream_buffers["scope"];
+        let buffer = &device.digital_stream_buffer;
         let oldest = buffer.bins.front().unwrap().t;
         let kept = buffer.last_t - oldest;
         assert!((1.99..=2.0).contains(&kept), "kept {kept} s of history");
