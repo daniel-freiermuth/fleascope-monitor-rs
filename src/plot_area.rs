@@ -439,6 +439,7 @@ impl PlotArea {
 
                 for (device_idx, device) in device_manager.get_devices_mut().iter_mut().enumerate()
                 {
+                    let connected = device.status().connected;
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&device.name).heading().strong());
@@ -446,7 +447,15 @@ impl PlotArea {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(format!("📡 {}", device.name));
-                                    ui.colored_label(Color32::GREEN, "●");
+                                    if connected {
+                                        ui.colored_label(Color32::GREEN, "●");
+                                    } else {
+                                        ui.colored_label(Color32::RED, "●");
+                                        ui.colored_label(
+                                            Color32::RED,
+                                            "Disconnected: showing last data",
+                                        );
+                                    }
                                 },
                             );
                         });
