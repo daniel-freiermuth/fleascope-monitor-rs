@@ -2,8 +2,8 @@
 //!
 //! [`DeviceManager::add_device`] connects to a scope, creates every channel between the
 //! UI-side [`FleaScopeDevice`] and its [`FleaWorker`], and spawns the worker on tokio.
-//! [`DeviceManager::remove_device`] stops the worker by sending `Exit` and dropping the
-//! device handle; the worker owns the scope and tears it down itself.
+//! [`DeviceManager::remove_device`] stops the worker by dropping the device handle,
+//! which closes its channels; the worker owns the scope and tears it down itself.
 
 use arc_swap::ArcSwap;
 use fleascope_rs::{
@@ -119,8 +119,8 @@ impl DeviceManager {
 
     pub fn remove_device(&mut self, index: usize) {
         if index < self.devices.len() {
-            let d = self.devices.remove(index);
-            d.stop();
+            // Dropping the device closes the worker's channels, which stops it.
+            self.devices.remove(index);
         } else {
             tracing::error!(
                 "Cannot remove device {}: only {} devices",
@@ -159,7 +159,6 @@ pub enum ControlCommand {
     StoreCalibration(),
     Pause,
     Resume,
-    Exit,
 }
 
 #[derive(Debug, Clone)]

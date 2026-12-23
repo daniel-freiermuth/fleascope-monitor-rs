@@ -142,10 +142,6 @@ impl FleaScopeDevice {
         self.send_control(ControlCommand::Pause);
     }
 
-    pub fn stop(self) {
-        self.send_control(ControlCommand::Exit);
-    }
-
     pub fn resume(&mut self) {
         self.send_control(ControlCommand::Resume);
     }
