@@ -20,6 +20,7 @@ use crate::device::{
     MAX_TIME_FRAME, MIN_TIME_FRAME, Notification, TriggerConfig, TriggeredCaptureConfig,
     WaveformConfig, WorkerStatus,
 };
+use crate::plot_area::{ContinuousBuffer, DigitalStreamBuffer};
 
 #[derive(Clone)]
 pub struct ContinuousCaptureConfig {
@@ -46,6 +47,10 @@ pub struct FleaScopeDevice {
     waveform_tx: Sender<WaveformConfig>, // Channel for waveform configuration
     pub batch_rx: tokio::sync::broadcast::Receiver<Arc<[f64]>>, // Channel for continuous batches
     pub digital_batch_rx: tokio::sync::mpsc::Receiver<(u16, u32, Vec<u16>)>, // Channel for digital-stream batches with their channel mask and sample interval
+    /// Plot history drained from `batch_rx`; lives and dies with this device.
+    pub continuous_buffer: ContinuousBuffer,
+    /// Plot history drained from `digital_batch_rx`; lives and dies with this device.
+    pub digital_stream_buffer: DigitalStreamBuffer,
     triggered_config: TriggeredCaptureConfig,
     continuous_config: ContinuousCaptureConfig,
     capture_mode: CaptureModeFlat,
@@ -101,6 +106,8 @@ impl FleaScopeDevice {
             waveform_tx,
             batch_rx,
             digital_batch_rx,
+            continuous_buffer: ContinuousBuffer::new(51_436),
+            digital_stream_buffer: DigitalStreamBuffer::new(),
             wrap: true,
         }
     }
@@ -264,7 +271,7 @@ impl FleaScopeDevice {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::device::DeviceData;
@@ -272,6 +279,19 @@ mod tests {
 
     /// A device in `mode`, with the receiver the worker watches for config changes.
     fn device_in(mode: CaptureMode) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
+        let (device, config_rx, _batch_tx) = device_with_batches(mode);
+        (device, config_rx)
+    }
+
+    /// A device named "test" in `mode`, with the receiver the worker watches for config
+    /// changes and the sender the worker streams continuous batches into.
+    pub(crate) fn device_with_batches(
+        mode: CaptureMode,
+    ) -> (
+        FleaScopeDevice,
+        watch::Receiver<CaptureConfig>,
+        tokio::sync::broadcast::Sender<Arc<[f64]>>,
+    ) {
         let initial_config = CaptureConfig {
             probe_multiplier: ProbeType::X1,
             mode,
@@ -285,7 +305,7 @@ mod tests {
         let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
         let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
         let (waveform_tx, _waveform_rx) = watch::channel(WaveformConfig::default());
-        let (_batch_tx, batch_rx) = tokio::sync::broadcast::channel(1);
+        let (batch_tx, batch_rx) = tokio::sync::broadcast::channel(1);
         let (_digital_tx, digital_rx) = tokio::sync::mpsc::channel(1);
         let data = Arc::new(ArcSwap::new(Arc::new(DeviceData {
             x_values: Vec::new(),
@@ -306,7 +326,7 @@ mod tests {
             digital_rx,
         );
         config_rx.mark_unchanged();
-        (device, config_rx)
+        (device, config_rx, batch_tx)
     }
 
     fn triggered() -> CaptureMode {

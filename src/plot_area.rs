@@ -380,8 +380,6 @@ pub struct PlotArea {
     plot_height: f32,
     colors: Vec<Color32>,
     show_grid: bool,
-    continuous_buffers: std::collections::HashMap<String, ContinuousBuffer>,
-    digital_stream_buffers: std::collections::HashMap<String, DigitalStreamBuffer>,
     width: u32,
 }
 
@@ -405,8 +403,6 @@ impl Default for PlotArea {
                 Color32::from_rgb(50, 205, 50),   // Lime Green
             ],
             show_grid: true,
-            continuous_buffers: std::collections::HashMap::new(),
-            digital_stream_buffers: std::collections::HashMap::new(),
             width: 1500,
         }
     }
@@ -504,37 +500,20 @@ impl PlotArea {
 
         match &device.get_capture_mode() {
             CaptureModeFlat::Continuous => {
+                let buffer_time = device.get_continuous_config().buffer_time;
+                let buffer = &mut device.continuous_buffer;
                 // Process any new batches from the channel
                 {
                     profiling::scope!("process_channel_batches");
-                    let device_name = &device.name;
-                    let buffer = self
-                        .continuous_buffers
-                        .entry(device_name.clone())
-                        .or_insert_with(|| {
-                            profiling::scope!("create_new_buffer");
-                            ContinuousBuffer::new(51_436)
-                        }); // 1 second max buffer
-
                     buffer.drain_batches(&mut device.batch_rx);
                     tracing::debug!("Cleaning up old batches");
-                    buffer.cleanup_old_batches(device.get_continuous_config().buffer_time);
+                    buffer.cleanup_old_batches(buffer_time);
                 }
                 profiling::scope!("continuous_mode_data");
 
-                let device_name = &device.name;
-
                 // Get windowed data from our channel-fed buffer
-                if let Some(buffer) = self.continuous_buffers.get(device_name) {
-                    profiling::scope!("buffer_windowed_data");
-                    buffer.get_data_in_window(
-                        device.get_continuous_config().buffer_time,
-                        device.wrap,
-                        self.width,
-                    )
-                } else {
-                    Vec::new()
-                }
+                profiling::scope!("buffer_windowed_data");
+                buffer.get_data_in_window(buffer_time, device.wrap, self.width)
             }
             CaptureModeFlat::Triggered => {
                 let data = device.data.load();
@@ -643,7 +622,7 @@ impl PlotArea {
                 });
             }
             CaptureModeFlat::DigitalStream => {
-                let Some(channel_data) = self.get_digital_stream_data(device) else {
+                let Some(channel_data) = Self::get_digital_stream_data(device) else {
                     ui.label("No active channels");
                     return;
                 };
@@ -686,16 +665,10 @@ impl PlotArea {
     /// Feeds this frame's digital-stream batches into the device's buffer and returns,
     /// per channel D0-D8, one (times, levels) segment per sampled run; a channel that is
     /// not in the stream mask or not enabled gets none. `None` when no channel is both.
-    fn get_digital_stream_data(
-        &mut self,
-        device: &mut FleaScopeDevice,
-    ) -> Option<Vec<Vec<Segment>>> {
-        let buffer = self
-            .digital_stream_buffers
-            .entry(device.name.clone())
-            .or_insert_with(DigitalStreamBuffer::new);
-
+    fn get_digital_stream_data(device: &mut FleaScopeDevice) -> Option<Vec<Vec<Segment>>> {
         let window_s = device.get_digital_stream_buffer_window_s();
+        let mask = device.get_digital_stream_channel_mask();
+        let buffer = &mut device.digital_stream_buffer;
         // Sync window before draining so step is correct for this frame's batches.
         buffer.set_window_s(window_s);
 
@@ -708,7 +681,6 @@ impl PlotArea {
         // Propagate the live rate estimate so the control panel can display it.
         device.measured_digital_sample_rate_hz = buffer.sample_rate_hz;
 
-        let mask = device.get_digital_stream_channel_mask();
         let has_data = (0..9).any(|ch| (mask >> ch) & 1 != 0 && device.enabled_channels[ch + 1]);
         if !has_data {
             return None;
@@ -732,7 +704,29 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::device::CaptureMode;
     use crate::device_worker::send_continuous_batch;
+    use crate::worker_interface::tests::device_with_batches;
+
+    fn has_points(segments: &[(Vec<f64>, Vec<f64>)]) -> bool {
+        segments.iter().any(|(times, _)| !times.is_empty())
+    }
+
+    /// Removing a scope and adding it again under the same name starts a new session:
+    /// the plot must not stitch the old session's samples in front of the new stream.
+    #[test]
+    fn readded_device_does_not_inherit_previous_samples() {
+        let mut plot = PlotArea::default();
+
+        let (mut first, _config_rx, batch_tx) = device_with_batches(CaptureMode::Continuous);
+        send_continuous_batch(&batch_tx, Arc::new([1.0; 1000]));
+        assert!(has_points(&plot.get_analog_data(&mut first)));
+        drop(first);
+
+        let (mut readded, _config_rx, _batch_tx) = device_with_batches(CaptureMode::Continuous);
+        assert_eq!(readded.name, "test", "re-added under the same name");
+        assert!(!has_points(&plot.get_analog_data(&mut readded)));
+    }
 
     /// After ~33 min of streaming at 1 MHz, absolute bin ids exceed `i32::MAX`
     /// for the smallest window; binning must still produce the window.
@@ -1043,9 +1037,8 @@ mod tests {
         device.enabled_channels[1 + 2] = false;
         stream(&tx, 0x00f, &[0x00f; 5600]);
 
-        let channels = PlotArea::default()
-            .get_digital_stream_data(&mut device)
-            .expect("D0 and D1 are active");
+        let channels =
+            PlotArea::get_digital_stream_data(&mut device).expect("D0 and D1 are active");
 
         let drawn: Vec<bool> = channels
             .iter()
@@ -1062,33 +1055,24 @@ mod tests {
         let (mut device, tx) = digital_stream_device(0x001);
         device.enabled_channels[1] = false;
         stream(&tx, 0x001, &[0x001; 560]);
-        assert!(
-            PlotArea::default()
-                .get_digital_stream_data(&mut device)
-                .is_none()
-        );
+        assert!(PlotArea::get_digital_stream_data(&mut device).is_none());
 
         // A single selected channel above D0 is enough.
         let (mut device, tx) = digital_stream_device(0x002);
         stream(&tx, 0x002, &[0x002; 560]);
-        assert!(
-            PlotArea::default()
-                .get_digital_stream_data(&mut device)
-                .is_some()
-        );
+        assert!(PlotArea::get_digital_stream_data(&mut device).is_some());
     }
 
     #[test]
     fn digital_stream_keeps_twice_the_display_window_of_history() {
         // 2.5 s streamed into the default 1 s window.
         let (mut device, tx) = digital_stream_device(0x001);
-        let mut plot = PlotArea::default();
         for _ in 0..5 {
             stream(&tx, 0x001, &vec![0x001; 50_008]);
-            plot.get_digital_stream_data(&mut device);
+            PlotArea::get_digital_stream_data(&mut device);
         }
 
-        let buffer = &plot.digital_stream_buffers["scope"];
+        let buffer = &device.digital_stream_buffer;
         let oldest = buffer.bins.front().unwrap().t;
         let kept = buffer.last_t - oldest;
         assert!((1.99..=2.0).contains(&kept), "kept {kept} s of history");
