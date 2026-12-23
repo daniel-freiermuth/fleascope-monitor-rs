@@ -93,15 +93,15 @@ fn dial_widget(
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
 
     // Handle interaction FIRST (before drawing anything)
-    if response.clicked() || response.dragged() {
-        if let Some(pointer_pos) = response.interact_pointer_pos() {
-            let normalized = pointer_to_normalized(rect, pointer_pos);
-            let new_value = range.start() + normalized * (range.end() - range.start());
-            if (*value - new_value).abs() > 0.001 {
-                // Only update if there's a meaningful change
-                *value = new_value;
-                response.mark_changed();
-            }
+    if (response.clicked() || response.dragged())
+        && let Some(pointer_pos) = response.interact_pointer_pos()
+    {
+        let normalized = pointer_to_normalized(rect, pointer_pos);
+        let new_value = range.start() + normalized * (range.end() - range.start());
+        if (*value - new_value).abs() > 0.001 {
+            // Only update if there's a meaningful change
+            *value = new_value;
+            response.mark_changed();
         }
     }
 
@@ -142,17 +142,17 @@ fn exponential_dial_widget(
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
 
     // Handle interaction FIRST (before drawing anything)
-    if response.clicked() || response.dragged() {
-        if let Some(pointer_pos) = response.interact_pointer_pos() {
-            let normalized = pointer_to_normalized(rect, pointer_pos);
+    if (response.clicked() || response.dragged())
+        && let Some(pointer_pos) = response.interact_pointer_pos()
+    {
+        let normalized = pointer_to_normalized(rect, pointer_pos);
 
-            // Convert back from exponential scale to actual value
-            let new_value = min_value * ((max_value / min_value).powf(normalized as f64));
-            if (*value - new_value).abs() > min_value * 0.001 {
-                // Only update if there's a meaningful change
-                *value = new_value;
-                response.mark_changed();
-            }
+        // Convert back from exponential scale to actual value
+        let new_value = min_value * ((max_value / min_value).powf(normalized as f64));
+        if (*value - new_value).abs() > min_value * 0.001 {
+            // Only update if there's a meaningful change
+            *value = new_value;
+            response.mark_changed();
         }
     }
 

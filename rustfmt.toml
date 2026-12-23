@@ -1,0 +1,2 @@
+# Keep the pre-2024 formatting style; the crate's language edition (Cargo.toml) is 2024.
+style_edition = "2021"
