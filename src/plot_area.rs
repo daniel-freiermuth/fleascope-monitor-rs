@@ -222,6 +222,9 @@ pub struct DigitalStreamBuffer {
     /// Bin still collecting samples; carries over between packets.
     pending: Option<DigitalBin>,
     last_t: f64,
+    /// Samples streamed but not yet on the time axis: dropped on the way, or received
+    /// while a free-run rate was unknown. Left as a gap once the rate is known.
+    unplaced_samples: usize,
     /// Estimated samples / second (from windowed counter); 0 until measured.
     pub sample_rate_hz: f64,
     /// Exact rate from the FW config; `None` for free-run (`us_per_sample` == 0).
@@ -247,6 +250,7 @@ impl DigitalStreamBuffer {
             bins: VecDeque::new(),
             pending: None,
             last_t: 0.0,
+            unplaced_samples: 0,
             sample_rate_hz: 0.0,
             configured_rate_hz: None,
             window_s: 1.0,
@@ -259,8 +263,10 @@ impl DigitalStreamBuffer {
     fn set_configured_us_per_sample(&mut self, us: u32) {
         let configured = (us > 0).then(|| 1_000_000.0 / f64::from(us));
         if configured != self.configured_rate_hz {
-            // The stream restarts at the new rate; the old estimate no longer applies.
+            // The stream restarts at the new rate; the old estimate no longer applies,
+            // and the old stream's unplaced samples cannot be spaced at the new rate.
             self.reset_rate();
+            self.unplaced_samples = 0;
         }
         self.configured_rate_hz = configured;
     }
@@ -289,12 +295,20 @@ impl DigitalStreamBuffer {
 
     /// Append samples decoded with `channel_mask`; bits outside it are 0, not measured lows.
     /// `us_per_sample` is the interval the batch was streamed at, so batches queued
-    /// before a rate change keep their own spacing.
-    pub fn add_batch(&mut self, channel_mask: u16, us_per_sample: u32, batch: &[u16]) {
+    /// before a rate change keep their own spacing. `lost_samples` were streamed just
+    /// before this batch but dropped on the way.
+    pub fn add_batch(
+        &mut self,
+        channel_mask: u16,
+        us_per_sample: u32,
+        lost_samples: usize,
+        batch: &[u16],
+    ) {
         if batch.is_empty() {
             return;
         }
         self.set_configured_us_per_sample(us_per_sample);
+        self.unplaced_samples += lost_samples;
         self.expire_idle_rate();
         self.last_batch = Some(Instant::now());
         self.rate_samples += batch.len() as u64;
@@ -310,10 +324,29 @@ impl DigitalStreamBuffer {
         let rate = match self.configured_rate_hz {
             Some(rate) => rate,
             None if self.sample_rate_hz > 0.0 => self.sample_rate_hz,
-            None => return,
+            None => {
+                self.unplaced_samples += batch.len();
+                return;
+            }
         };
         let dt = 1.0 / rate;
         let step = ((rate * self.window_s / Self::MAX_POINTS as f64) as usize).max(1);
+
+        if self.unplaced_samples > 0 {
+            // Nothing is drawn for the unplaced samples: end the bin before them and
+            // mark their time unsampled, so no line spans the gap.
+            if let Some(bin) = self.pending.take() {
+                self.bins.push_back(bin);
+            }
+            self.bins.push_back(DigitalBin {
+                t: self.last_t,
+                all_high: 0,
+                any_high: 0,
+                sampled: 0,
+                count: 0,
+            });
+            self.last_t += std::mem::take(&mut self.unplaced_samples) as f64 * dt;
+        }
 
         for &sample in batch {
             let bin = self.pending.get_or_insert(DigitalBin {
@@ -723,8 +756,8 @@ impl PlotArea {
         // Sync window before draining so step is correct for this frame's batches.
         buffer.set_window_s(window_s);
 
-        while let Ok((channel_mask, us, batch)) = device.digital_batch_rx.try_recv() {
-            buffer.add_batch(channel_mask, us, &batch);
+        while let Ok((channel_mask, us, lost, batch)) = device.digital_batch_rx.try_recv() {
+            buffer.add_batch(channel_mask, us, lost, &batch);
         }
         buffer.cleanup(window_s * 2.0);
         buffer.expire_idle_rate();
@@ -1028,7 +1061,7 @@ mod tests {
         let mut samples = vec![0u16; 560];
         samples[200] = 0b1; // one-sample pulse on D0, inside the 5th bin
         for packet in samples.chunks(56) {
-            buf.add_batch(0x1ff, 10, packet);
+            buf.add_batch(0x1ff, 10, 0, packet);
         }
 
         let (times, d0) = single_segment(&buf, 0);
@@ -1046,11 +1079,11 @@ mod tests {
         // 100 kHz; D1 is high throughout. 0.5 s streamed with mask 0x001, then 0.5 s with 0x003.
         let mut buf = DigitalStreamBuffer::new();
         for _ in 0..50_000 / 56 {
-            buf.add_batch(0x001, 10, &[0x001; 56]);
+            buf.add_batch(0x001, 10, 0, &[0x001; 56]);
         }
         let restart = buf.last_t;
         for _ in 0..50_000 / 56 {
-            buf.add_batch(0x003, 10, &[0x003; 56]);
+            buf.add_batch(0x003, 10, 0, &[0x003; 56]);
         }
 
         let (times, d1) = single_segment(&buf, 1);
@@ -1069,7 +1102,7 @@ mod tests {
 
     fn feed(buf: &mut DigitalStreamBuffer, channel_mask: u16, us_per_sample: u32, samples: &[u16]) {
         for packet in samples.chunks(56) {
-            buf.add_batch(channel_mask, us_per_sample, packet);
+            buf.add_batch(channel_mask, us_per_sample, 0, packet);
         }
     }
 
@@ -1174,7 +1207,7 @@ mod tests {
     #[test]
     fn free_run_digital_samples_wait_for_a_measured_rate() {
         let mut buf = DigitalStreamBuffer::new();
-        buf.add_batch(0x1ff, 0, &[0b1; 56]);
+        buf.add_batch(0x1ff, 0, 0, &[0b1; 56]);
 
         assert!(buf.sample_rate_hz == 0.0, "no rate is known yet");
         assert_eq!(buf.get_channel_segments(0, 1.0), []);
@@ -1203,7 +1236,107 @@ mod tests {
         );
     }
 
-    type DigitalBatchTx = tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>;
+    #[test]
+    fn dropped_digital_packets_leave_a_gap() {
+        // 100 kHz; D0 is high for 0.3 s, then 0.2 s of samples are dropped while D0
+        // goes low, then 0.3 s low arrives.
+        let mut buf = DigitalStreamBuffer::new();
+        feed(&mut buf, 0x001, 10, &vec![0x001; 30_016]);
+        let lost = 20_000;
+        buf.add_batch(0x001, 10, lost, &[0; 56]);
+        feed(&mut buf, 0x001, 10, &vec![0; 29_928]);
+
+        let segments = buf.get_channel_segments(0, 1.0);
+
+        assert_eq!(
+            segments.len(),
+            2,
+            "the drop must split D0 into two segments"
+        );
+        let (before, high) = &segments[0];
+        let (after, low) = &segments[1];
+        assert!(high.iter().all(|&v| v > 0.5) && low.iter().all(|&v| v < 0.5));
+        let gap = after[0] - before.last().unwrap();
+        assert!(gap >= lost as f64 * 10e-6, "gap of only {gap} s");
+        assert!(
+            (buf.last_t - 0.8).abs() < 1e-9,
+            "the time axis must count the dropped samples: {} s",
+            buf.last_t
+        );
+    }
+
+    /// Streams free-run (`us_per_sample` 0) packets of `sample` on D0 for `duration`,
+    /// one per millisecond, the first one reporting `lost` dropped samples.
+    /// Returns how many packets arrived before a rate was measured, and that rate.
+    fn feed_free_run_for(
+        buf: &mut DigitalStreamBuffer,
+        sample: u16,
+        lost: usize,
+        duration: std::time::Duration,
+    ) -> (usize, f64) {
+        let start = Instant::now();
+        let mut lost = lost;
+        let mut unmeasured = 0;
+        let mut first_rate = 0.0;
+        while start.elapsed() < duration {
+            buf.add_batch(0x001, 0, std::mem::take(&mut lost), &[sample; 56]);
+            if first_rate == 0.0 {
+                first_rate = buf.sample_rate_hz;
+                unmeasured += usize::from(first_rate == 0.0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (unmeasured, first_rate)
+    }
+
+    #[test]
+    fn dropped_free_run_packets_leave_a_gap_after_a_long_stall() {
+        // A stall longer than the rate window forgets the free-run rate, so the batch
+        // reporting the drop arrives while no rate is known.
+        let mut buf = DigitalStreamBuffer::new();
+        feed_free_run_for(&mut buf, 0x001, 0, std::time::Duration::from_millis(700));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let lost = 20_000;
+        let (unmeasured, rate) =
+            feed_free_run_for(&mut buf, 0, lost, std::time::Duration::from_millis(700));
+
+        let segments = buf.get_channel_segments(0, 100.0);
+
+        assert_eq!(
+            segments.len(),
+            2,
+            "the drop must split D0 into two segments"
+        );
+        assert!(segments[0].1.iter().all(|&v| v > 0.5));
+        assert!(segments[1].1.iter().all(|&v| v < 0.5));
+        // The packets received while the rate was re-measured are not drawn either.
+        assert!(unmeasured > 0 && rate > 0.0);
+        let gap = segments[1].0[0] - segments[0].0.last().unwrap();
+        let expected = (lost + unmeasured * 56) as f64 / rate;
+        assert!(
+            gap >= expected - 1e-9,
+            "gap of {gap} s, but {lost} dropped and {unmeasured} unplaced packets at {rate} Hz take {expected} s"
+        );
+    }
+
+    #[test]
+    fn unmeasured_free_run_samples_are_not_spaced_at_the_next_streams_interval() {
+        // The slider leaves MAX before a free-run rate was measured; the restarted
+        // stream delivers one packet at 8738 us.
+        let mut buf = DigitalStreamBuffer::new();
+        feed(&mut buf, 0x001, 0, &[0x001; 5 * 56]);
+        assert!(buf.sample_rate_hz == 0.0, "no rate is known yet");
+        let before = buf.last_t;
+        feed(&mut buf, 0x001, 8738, &[0; 56]);
+
+        let advanced = buf.last_t - before;
+        assert!(
+            (advanced - 56.0 * 8738e-6).abs() < 1e-9,
+            "56 samples at 8738 us advanced the time axis by {advanced} s"
+        );
+    }
+
+    type DigitalBatchTx = tokio::sync::mpsc::Sender<(u16, u32, usize, Vec<u16>)>;
 
     /// The UI side of a device in digital-stream mode with `channel_mask` selected and
     /// no worker behind it, plus the sender the worker streams its batches into.
@@ -1254,7 +1387,7 @@ mod tests {
     /// Streams `samples` at 100 kHz in 56-sample packets decoded with `stream_mask`.
     fn stream(tx: &DigitalBatchTx, stream_mask: u16, samples: &[u16]) {
         for packet in samples.chunks(56) {
-            tx.try_send((stream_mask, 10, packet.to_vec())).unwrap();
+            tx.try_send((stream_mask, 10, 0, packet.to_vec())).unwrap();
         }
     }
 
