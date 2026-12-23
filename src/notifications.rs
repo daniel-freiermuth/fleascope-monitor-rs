@@ -133,8 +133,7 @@ impl NotificationManager {
                 ui.set_max_width(350.0);
 
                 for notification in &self.notifications {
-                    let response = Self::render_notification(ui, notification);
-                    if response.clicked() {
+                    if Self::render_notification(ui, notification) {
                         to_remove.push(notification.id);
                     }
                 }
@@ -146,7 +145,8 @@ impl NotificationManager {
         }
     }
 
-    fn render_notification(ui: &mut egui::Ui, notification: &Notification) -> egui::Response {
+    /// Renders one notification and returns whether its dismiss button was clicked.
+    fn render_notification(ui: &mut egui::Ui, notification: &Notification) -> bool {
         let color = notification.get_color();
         let icon = notification.get_icon();
 
@@ -162,32 +162,81 @@ impl NotificationManager {
                 color: Color32::from_black_alpha(50),
             });
 
-        frame
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon).size(16.0));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&notification.message).color(color).strong());
+        let mut dismissed = false;
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon).size(16.0));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&notification.message).color(color).strong());
 
-                        // Show time remaining as a progress bar
-                        let elapsed = notification.created_at.elapsed().as_secs_f32();
-                        let progress = 1.0 - (elapsed / notification.duration_secs).clamp(0.0, 1.0);
+                    // Show time remaining as a progress bar
+                    let elapsed = notification.created_at.elapsed().as_secs_f32();
+                    let progress = 1.0 - (elapsed / notification.duration_secs).clamp(0.0, 1.0);
 
-                        let progress_bar = egui::ProgressBar::new(progress)
-                            .desired_width(250.0)
-                            .desired_height(3.0)
-                            .fill(color.gamma_multiply(0.8));
+                    let progress_bar = egui::ProgressBar::new(progress)
+                        .desired_width(250.0)
+                        .desired_height(3.0)
+                        .fill(color.gamma_multiply(0.8));
 
-                        ui.add(progress_bar);
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
-                            // Will be handled by the caller
-                        }
-                    });
+                    ui.add(progress_bar);
                 });
-            })
-            .response
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    dismissed = ui.small_button("✖").on_hover_text("Dismiss").clicked();
+                });
+            });
+        });
+        dismissed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(ctx: &egui::Context, manager: &mut NotificationManager, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| manager.ui(ui.ctx()));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn clicking_dismiss_button_removes_notification() {
+        let ctx = egui::Context::default();
+        let mut manager = NotificationManager::default();
+        manager.add_error("boom");
+
+        // Let the area lay itself out so its rect is known.
+        for _ in 0..3 {
+            run_frame(&ctx, &mut manager, vec![]);
+        }
+        let area = ctx.memory(|m| m.area_rect(egui::Id::unique("notifications")));
+        assert!(area.is_some(), "notification area was not laid out");
+        let area = area.unwrap_or(egui::Rect::NOTHING);
+        // The ✖ button sits in the top-right corner, inside the frame's 12 px inner margin.
+        let pos = egui::pos2(area.right() - 12.0 - 6.0, area.top() + 12.0 + 6.0);
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        run_frame(&ctx, &mut manager, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(&ctx, &mut manager, vec![button(true)]);
+        run_frame(&ctx, &mut manager, vec![button(false)]);
+        run_frame(&ctx, &mut manager, vec![]);
+
+        assert!(
+            manager.notifications.is_empty(),
+            "notification still shown after clicking ✖"
+        );
     }
 }
