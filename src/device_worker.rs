@@ -680,10 +680,13 @@ impl FleaWorker {
                     tracing::error!("Error reading from continuous stream: {}", e);
                     self.set_lost_connection().await;
                     // A timeout leaves the port usable, so hand the stopped scope back.
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        && let Ok(scope) = streaming_scope.stop()
-                    {
-                        return Ok(scope);
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        match streaming_scope.stop() {
+                            Ok(scope) => return Ok(scope),
+                            Err(stop_err) => tracing::error!(
+                                "Failed to stop continuous stream after read timeout: {stop_err}"
+                            ),
+                        }
                     }
                     return Err(ConnectionLost(
                         Error::new(e).context("Connection lost during continuous read"),
@@ -763,10 +766,13 @@ impl FleaWorker {
                     tracing::error!("Error reading from digital stream: {}", e);
                     self.set_lost_connection().await;
                     // A timeout leaves the port usable, so hand the stopped scope back.
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        && let Ok(scope) = streaming_scope.stop()
-                    {
-                        return Ok(scope);
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        match streaming_scope.stop() {
+                            Ok(scope) => return Ok(scope),
+                            Err(stop_err) => tracing::error!(
+                                "Failed to stop digital stream after read timeout: {stop_err}"
+                            ),
+                        }
                     }
                     return Err(ConnectionLost(
                         Error::new(e).context("Connection lost during digital stream"),
