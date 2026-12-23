@@ -91,6 +91,16 @@ pub fn send_continuous_batch(
     }
 }
 
+/// Hands a digital-stream packet to the plot without blocking the stream.
+pub fn send_digital_batch(
+    tx: &tokio::sync::broadcast::Sender<(u16, u32, Arc<[u16]>)>,
+    batch: (u16, u32, Arc<[u16]>),
+) {
+    if tx.send(batch).is_err() {
+        tracing::warn!("Failed to send digital batch - receiver dropped");
+    }
+}
+
 /// Reads per second, measured over windows of at least a second.
 struct ReadRate {
     count: u32,
@@ -150,7 +160,7 @@ pub struct FleaWorker {
     pub batch_tx: tokio::sync::broadcast::Sender<ContinuousBatch>,
     /// Digital-stream samples with the channel mask they were decoded with and the
     /// sample interval they were streamed at.
-    pub digital_batch_tx: tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>,
+    pub digital_batch_tx: tokio::sync::broadcast::Sender<(u16, u32, Arc<[u16]>)>,
     /// Whether the device is still attached. Nothing touches the port while paused, and
     /// every fleascope-rs call on an unplugged port panics, so the pause polls this.
     pub device_present: Box<dyn Fn() -> bool + Send + Sync>,
@@ -780,21 +790,10 @@ impl FleaWorker {
                     self.count_read(rate);
                     {
                         profiling::scope!("send_digital_batch_channel");
-                        match self.digital_batch_tx.try_send((
-                            channel_mask,
-                            us_per_sample,
-                            bitmasks,
-                        )) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::debug!(
-                                    "Digital batch channel full - dropping batch (UI not draining fast enough)"
-                                );
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                tracing::warn!("Failed to send digital batch - receiver dropped");
-                            }
-                        }
+                        send_digital_batch(
+                            &self.digital_batch_tx,
+                            (channel_mask, us_per_sample, bitmasks.into()),
+                        );
                     }
                     if self.check_settings_changed() {
                         return self.stopped(streaming_scope.stop()).await;
@@ -856,7 +855,7 @@ mod tests {
         let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let (_waveform_tx, waveform_rx) = watch::channel(WaveformConfig::default());
         let (batch_tx, _batch_rx) = tokio::sync::broadcast::channel(1);
-        let (digital_batch_tx, _digital_batch_rx) = tokio::sync::mpsc::channel(1);
+        let (digital_batch_tx, _digital_batch_rx) = tokio::sync::broadcast::channel(1);
         let (status_tx, status_rx) = watch::channel(WorkerStatus {
             running: true,
             connected: true,
@@ -1649,7 +1648,7 @@ mod tests {
     async fn digital_stream_forwards_packets_and_restarts_on_change() {
         let (mut worker, status_rx) = test_worker();
         let ui = attach_ui(&mut worker);
-        let (digital_tx, mut digital_rx) = tokio::sync::mpsc::channel(64);
+        let (digital_tx, mut digital_rx) = tokio::sync::broadcast::channel(1024);
         worker.digital_batch_tx = digital_tx;
         worker
             .status_tx
@@ -1669,8 +1668,13 @@ mod tests {
                 .unwrap();
             batches.push(batch);
         }
-        let [none, ch0, ch2] =
-            streamed_batches().map(|batch| (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, batch));
+        let [none, ch0, ch2] = streamed_batches().map(|batch| {
+            (
+                DIGITAL_MASK,
+                DIGITAL_US_PER_SAMPLE,
+                Arc::<[u16]>::from(batch),
+            )
+        });
         assert_eq!(
             batches,
             [none.clone(), ch0.clone(), ch2.clone(), none, ch0, ch2],
@@ -1730,7 +1734,7 @@ mod tests {
         const TRIGGERED_RATE: f64 = 20.0;
         let (mut worker, mut status_rx) = test_worker();
         let ui = attach_ui(&mut worker);
-        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        let (digital_tx, _digital_rx) = tokio::sync::broadcast::channel(64);
         worker.digital_batch_tx = digital_tx;
         worker
             .status_tx
@@ -1780,7 +1784,7 @@ mod tests {
     async fn digital_stream_keeps_data_age_current_while_running() {
         let (mut worker, status_rx) = test_worker();
         let ui = attach_ui(&mut worker);
-        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        let (digital_tx, _digital_rx) = tokio::sync::broadcast::channel(64);
         worker.digital_batch_tx = digital_tx;
         let config = digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE);
         ui.config_tx.send(config.clone()).unwrap();
@@ -1818,7 +1822,7 @@ mod tests {
     async fn stream_rate_is_cleared_when_switching_to_triggered() {
         let (mut worker, mut status_rx) = test_worker();
         let ui = attach_ui(&mut worker);
-        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        let (digital_tx, _digital_rx) = tokio::sync::broadcast::channel(64);
         worker.digital_batch_tx = digital_tx;
         ui.config_tx
             .send(digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE))
@@ -1874,7 +1878,7 @@ mod tests {
     async fn digital_stream_survives_undrained_ui(keep_receiver: bool) {
         let (mut worker, mut status_rx) = test_worker();
         let ui = attach_ui(&mut worker);
-        let (digital_tx, digital_rx) = tokio::sync::mpsc::channel(1);
+        let (digital_tx, digital_rx) = tokio::sync::broadcast::channel(1);
         worker.digital_batch_tx = digital_tx;
         let mut digital_rx = keep_receiver.then_some(digital_rx);
         worker
@@ -1915,11 +1919,12 @@ mod tests {
             .await;
         }
         if let Some(digital_rx) = &mut digital_rx {
-            let [none, ..] = streamed_batches();
-            assert_eq!(
-                digital_rx.try_recv().unwrap(),
-                (DIGITAL_MASK, DIGITAL_US_PER_SAMPLE, none),
-                "first batch is kept"
+            assert!(
+                matches!(
+                    digital_rx.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                ),
+                "new batches must overwrite the oldest"
             );
             tokio::time::timeout(Duration::from_secs(2), digital_rx.recv())
                 .await
@@ -2127,7 +2132,7 @@ mod tests {
     async fn digital_stream_unplug_drops_scope() {
         let (mut worker, mut status_rx) = test_worker();
         let mut ui = attach_ui(&mut worker);
-        let (digital_tx, mut digital_rx) = tokio::sync::mpsc::channel(64);
+        let (digital_tx, mut digital_rx) = tokio::sync::broadcast::channel(1024);
         worker.digital_batch_tx = digital_tx;
         ui.config_tx
             .send(digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE))

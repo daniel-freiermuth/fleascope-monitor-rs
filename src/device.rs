@@ -60,9 +60,8 @@ impl DeviceManager {
         let (batch_tx, batch_rx) = tokio::sync::broadcast::channel(128);
         // Digital packets hold only a few dozen samples, so allow many more in flight.
         // Each carries the channel mask it was decoded with and the sample interval
-        // it was streamed at.
-        let (digital_batch_tx, digital_batch_rx) =
-            tokio::sync::mpsc::channel::<(u16, u32, Vec<u16>)>(1024);
+        // it was streamed at. Like batches, new packets overwrite the oldest.
+        let (digital_batch_tx, digital_batch_rx) = tokio::sync::broadcast::channel(1024);
 
         let (status_tx, status_rx) = watch::channel(WorkerStatus {
             running: true,

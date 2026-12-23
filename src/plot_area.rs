@@ -6,6 +6,7 @@ use crate::{
 use egui::{Color32, RichText};
 use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -287,6 +288,63 @@ impl DigitalStreamBuffer {
         self.last_batch = None;
     }
 
+    /// Appends every packet the worker has sent since the last frame. Packets the
+    /// channel overwrote while the UI was not draining leave a gap in the time axis
+    /// that no channel is drawn across.
+    pub fn drain_batches(
+        &mut self,
+        rx: &mut tokio::sync::broadcast::Receiver<(u16, u32, Arc<[u16]>)>,
+    ) {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let mut lost_batches = 0;
+        loop {
+            match rx.try_recv() {
+                Ok((channel_mask, us_per_sample, batch)) => {
+                    if lost_batches > 0 {
+                        // A stream sends equal-sized packets, so the lost ones were this long too.
+                        let lost = usize::try_from(lost_batches).unwrap_or(usize::MAX);
+                        self.skip_lost_samples(us_per_sample, lost.saturating_mul(batch.len()));
+                        lost_batches = 0;
+                    }
+                    self.add_batch(channel_mask, us_per_sample, &batch);
+                }
+                Err(TryRecvError::Lagged(n)) => {
+                    tracing::debug!("UI fell behind: {n} digital batches were overwritten");
+                    lost_batches += n;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    /// Ends the drawn lines before `lost` samples that never arrived and moves the
+    /// time axis past them.
+    fn skip_lost_samples(&mut self, us_per_sample: u32, lost: usize) {
+        self.set_configured_us_per_sample(us_per_sample);
+        if let Some(bin) = self.pending.take() {
+            self.bins.push_back(bin);
+        }
+        // No channel was measured, so every line breaks here.
+        self.bins.push_back(DigitalBin {
+            t: self.last_t,
+            all_high: 0,
+            any_high: 0,
+            sampled: 0,
+            count: lost,
+        });
+        if let Some(rate) = self.time_axis_rate() {
+            self.last_t += lost as f64 / rate;
+        }
+    }
+
+    /// Samples per second on the time axis. Free-run samples can't be placed on it
+    /// until the rate is measured.
+    fn time_axis_rate(&self) -> Option<f64> {
+        self.configured_rate_hz
+            .or((self.sample_rate_hz > 0.0).then_some(self.sample_rate_hz))
+    }
+
     /// Append samples decoded with `channel_mask`; bits outside it are 0, not measured lows.
     /// `us_per_sample` is the interval the batch was streamed at, so batches queued
     /// before a rate change keep their own spacing.
@@ -306,11 +364,8 @@ impl DigitalStreamBuffer {
             self.rate_window_start = Some(Instant::now());
         }
 
-        // Free-run samples can't be placed on the time axis until the rate is measured.
-        let rate = match self.configured_rate_hz {
-            Some(rate) => rate,
-            None if self.sample_rate_hz > 0.0 => self.sample_rate_hz,
-            None => return,
+        let Some(rate) = self.time_axis_rate() else {
+            return;
         };
         let dt = 1.0 / rate;
         let step = ((rate * self.window_s / Self::MAX_POINTS as f64) as usize).max(1);
@@ -723,9 +778,7 @@ impl PlotArea {
         // Sync window before draining so step is correct for this frame's batches.
         buffer.set_window_s(window_s);
 
-        while let Ok((channel_mask, us, batch)) = device.digital_batch_rx.try_recv() {
-            buffer.add_batch(channel_mask, us, &batch);
-        }
+        buffer.drain_batches(&mut device.digital_batch_rx);
         buffer.cleanup(window_s * 2.0);
         buffer.expire_idle_rate();
 
@@ -752,8 +805,7 @@ mod tests {
 
     use super::*;
     use crate::device::{CaptureMode, WaveformConfig};
-    use crate::device_worker::send_continuous_batch;
-    use std::sync::Arc;
+    use crate::device_worker::{send_continuous_batch, send_digital_batch};
 
     /// After ~33 min of streaming at 1 MHz, absolute bin ids exceed `i32::MAX`
     /// for the smallest window; binning must still produce the window.
@@ -871,7 +923,7 @@ mod tests {
         let (_, notification_rx) = tokio::sync::mpsc::channel(1);
         let (waveform_tx, _) = tokio::sync::watch::channel(WaveformConfig::default());
         let (batch_tx, batch_rx) = tokio::sync::broadcast::channel(128);
-        let (_, digital_batch_rx) = tokio::sync::mpsc::channel(1);
+        let (_, digital_batch_rx) = tokio::sync::broadcast::channel(1);
         let data = Arc::new(arc_swap::ArcSwap::from_pointee(crate::device::DeviceData {
             x_values: Vec::new(),
             data_points: Vec::new(),
@@ -1180,6 +1232,54 @@ mod tests {
         assert_eq!(buf.get_channel_segments(0, 1.0), []);
     }
 
+    /// Streams 5 drained packets of 56 samples, then 6 during a stall into a channel
+    /// that holds 4, at `us_per_sample`; D0 is high in odd stall packets.
+    fn stall(buf: &mut DigitalStreamBuffer, us_per_sample: u32) {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        for _ in 0..5 {
+            send_digital_batch(&tx, (0x001, us_per_sample, Arc::new([0; 56])));
+            buf.drain_batches(&mut rx);
+        }
+        for i in 1..=6 {
+            send_digital_batch(&tx, (0x001, us_per_sample, Arc::new([i % 2; 56])));
+        }
+        buf.drain_batches(&mut rx);
+    }
+
+    #[test]
+    fn free_run_packets_lost_in_a_stall_are_skipped_at_the_measured_rate() {
+        let mut buf = DigitalStreamBuffer::new();
+        buf.set_window_s(0.02);
+        buf.sample_rate_hz = 100_000.0;
+        stall(&mut buf, 0);
+
+        let segments = buf.get_channel_segments(0, 0.02);
+        assert_eq!(segments.len(), 2, "D0 drawn across the lost packets");
+        let gap = segments[1].0[0] - segments[0].0[279];
+        assert!((gap - 113e-5).abs() < 1e-9, "lost packets span {gap} s");
+    }
+
+    #[test]
+    fn bin_open_when_packets_are_lost_does_not_span_the_gap() {
+        // 1 s window at 100 kHz: 48 samples per bin, so 280 samples leave one open.
+        let mut buf = DigitalStreamBuffer::new();
+        stall(&mut buf, 10);
+
+        assert!(
+            buf.bins
+                .iter()
+                .zip(buf.bins.iter().skip(1))
+                .all(|(a, b)| a.t <= b.t),
+            "bins out of time order"
+        );
+        let segments = buf.get_channel_segments(0, 1.0);
+        assert_eq!(segments.len(), 2, "D0 drawn across the lost packets");
+        assert!(
+            segments[1].0[0] - segments[0].0.last().unwrap() > 112e-5,
+            "a bin spans the lost packets"
+        );
+    }
+
     #[test]
     fn packets_queued_before_a_rate_change_keep_their_own_sample_interval() {
         // 100 kHz stream; the slider moves to 8738 us while 5 packets are still queued,
@@ -1203,7 +1303,7 @@ mod tests {
         );
     }
 
-    type DigitalBatchTx = tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>;
+    type DigitalBatchTx = tokio::sync::broadcast::Sender<(u16, u32, Arc<[u16]>)>;
 
     /// The UI side of a device in digital-stream mode with `channel_mask` selected and
     /// no worker behind it, plus the sender the worker streams its batches into.
@@ -1228,7 +1328,7 @@ mod tests {
         let (_, notification_rx) = mpsc::channel(1);
         let (waveform_tx, _) = watch::channel(WaveformConfig::default());
         let (_, batch_rx) = broadcast::channel(1);
-        let (digital_tx, digital_rx) = mpsc::channel(10_000);
+        let (digital_tx, digital_rx) = broadcast::channel(10_000);
         let data = Arc::new(arc_swap::ArcSwap::new(Arc::new(DeviceData {
             x_values: Vec::new(),
             data_points: Vec::new(),
@@ -1254,7 +1354,7 @@ mod tests {
     /// Streams `samples` at 100 kHz in 56-sample packets decoded with `stream_mask`.
     fn stream(tx: &DigitalBatchTx, stream_mask: u16, samples: &[u16]) {
         for packet in samples.chunks(56) {
-            tx.try_send((stream_mask, 10, packet.to_vec())).unwrap();
+            tx.send((stream_mask, 10, packet.into())).unwrap();
         }
     }
 
@@ -1289,6 +1389,40 @@ mod tests {
         let (mut device, tx) = digital_stream_device(0x002);
         stream(&tx, 0x002, &[0x002; 560]);
         assert!(PlotArea::get_digital_stream_data(&mut device).is_some());
+    }
+
+    /// While the UI is not draining (window minimized, frames skipped) the worker
+    /// streams on. The next frame must show the newest packets, keep the history it
+    /// already drew, and not join the two as if nothing was lost in between.
+    #[test]
+    fn stalled_ui_shows_newest_digital_packets_after_a_gap_in_its_history() {
+        // 100 kHz; a 20 ms window bins every sample on its own.
+        let (mut device, _) = digital_stream_device(0x001);
+        *device.get_mut_digital_stream_buffer_window_s() = 0.02;
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        device.digital_batch_rx = rx;
+        let send = |level: u16| send_digital_batch(&tx, (0x001, 10, Arc::new([level; 56])));
+        for _ in 0..5 {
+            send(0);
+            PlotArea::get_digital_stream_data(&mut device);
+        }
+        // Six packets arrive during the stall; the channel holds four. D0 is high in odd ones.
+        for i in 1..=6 {
+            send(i % 2);
+        }
+
+        let mut d0 = PlotArea::get_digital_stream_data(&mut device)
+            .unwrap()
+            .remove(0);
+        assert_eq!(d0.len(), 2, "D0 drawn across the lost packets");
+        let (history_times, history) = d0.remove(0);
+        assert_eq!(history, [0.0; 5 * 56]);
+        let (times, values) = d0.remove(0);
+        let newest: Vec<f64> = (3..=6).flat_map(|i| [f64::from(i % 2); 56]).collect();
+        assert_eq!(values, newest, "D0 shows other than the newest packets");
+        // Packet 3 starts at sample 392: after the 280 drawn samples and the lost packets 1 and 2.
+        let gap = times[0] - history_times[279];
+        assert!((gap - 113e-5).abs() < 1e-9, "lost packets span {gap} s");
     }
 
     #[test]
