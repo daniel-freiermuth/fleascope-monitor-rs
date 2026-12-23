@@ -147,7 +147,10 @@ impl FleaScopeDevice {
 
     pub fn set_probe_multiplier(&mut self, multiplier: ProbeType) {
         self.probe_multiplier = multiplier;
-        self.signal_config_change();
+        // The digital stream reads no analog samples, so the probe does not affect it.
+        if self.capture_mode != CaptureModeFlat::DigitalStream {
+            self.signal_config_change();
+        }
     }
 
     pub fn set_trigger_config(&mut self, trigger_config: TriggerConfig) {
@@ -196,7 +199,9 @@ impl FleaScopeDevice {
     pub fn set_time_frame(&mut self, time_frame: f64) {
         // Clamp time frame to valid range: 122μs to 3.49s
         self.triggered_config.time_frame = time_frame.clamp(MIN_TIME_FRAME, MAX_TIME_FRAME);
-        self.signal_config_change();
+        if self.capture_mode == CaptureModeFlat::Triggered {
+            self.signal_config_change();
+        }
     }
 
     pub fn get_digital_stream_channel_mask(&self) -> u16 {
@@ -248,5 +253,118 @@ impl FleaScopeDevice {
         self.control_signal_tx
             .try_send(ControlCommand::StoreCalibration())
             .map_err(|e| anyhow::anyhow!("Failed to send storage command: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::device::DeviceData;
+    use std::time::Instant;
+
+    /// A device in `mode`, with the receiver the worker watches for config changes.
+    fn device_in(mode: CaptureMode) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
+        let initial_config = CaptureConfig {
+            probe_multiplier: ProbeType::X1,
+            mode,
+        };
+        let (config_tx, mut config_rx) = watch::channel(initial_config.clone());
+        let (_status_tx, status_rx) = watch::channel(WorkerStatus {
+            running: true,
+            connected: true,
+            update_rate: 0.0,
+        });
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
+        let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
+        let (waveform_tx, _waveform_rx) = watch::channel(WaveformConfig::default());
+        let (_batch_tx, batch_rx) = tokio::sync::broadcast::channel(1);
+        let (_digital_tx, digital_rx) = tokio::sync::mpsc::channel(1);
+        let data = Arc::new(ArcSwap::new(Arc::new(DeviceData {
+            x_values: Vec::new(),
+            data_points: Vec::new(),
+            last_update: Instant::now(),
+        })));
+        let device = FleaScopeDevice::new(
+            "test".into(),
+            config_tx,
+            data,
+            status_rx,
+            control_tx,
+            notification_rx,
+            initial_config,
+            waveform_tx,
+            WaveformConfig::default(),
+            batch_rx,
+            digital_rx,
+        );
+        config_rx.mark_unchanged();
+        (device, config_rx)
+    }
+
+    fn triggered() -> CaptureMode {
+        CaptureMode::Triggered(TriggeredCaptureConfig::default())
+    }
+
+    fn digital_stream() -> CaptureMode {
+        CaptureMode::DigitalStream {
+            channel_mask: 0x1ff,
+            us_per_sample: 10,
+        }
+    }
+
+    fn time_frame(config: &CaptureConfig) -> Option<f64> {
+        match config.mode {
+            CaptureMode::Triggered(TriggeredCaptureConfig { time_frame, .. }) => Some(time_frame),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn time_frame_restarts_only_triggered_captures() {
+        for mode in [CaptureMode::Continuous {}, digital_stream()] {
+            let (mut device, config_rx) = device_in(mode.clone());
+            device.set_time_frame(0.5);
+            assert!(
+                !config_rx.has_changed().unwrap(),
+                "the time frame must not restart a {mode:?} stream"
+            );
+        }
+
+        let (mut device, mut config_rx) = device_in(triggered());
+        device.set_time_frame(0.5);
+        assert!(config_rx.has_changed().unwrap());
+        assert_eq!(time_frame(&config_rx.borrow_and_update()), Some(0.5));
+    }
+
+    #[test]
+    fn time_frame_set_outside_triggered_mode_applies_on_switch() {
+        let (mut device, mut config_rx) = device_in(CaptureMode::Continuous {});
+        device.set_time_frame(0.5);
+        device.set_capture_mode(CaptureModeFlat::Triggered);
+        assert_eq!(time_frame(&config_rx.borrow_and_update()), Some(0.5));
+    }
+
+    #[test]
+    fn probe_restarts_only_analog_captures() {
+        let (mut device, config_rx) = device_in(digital_stream());
+        device.set_probe_multiplier(ProbeType::X10);
+        assert!(
+            !config_rx.has_changed().unwrap(),
+            "the probe must not restart a digital stream"
+        );
+
+        for mode in [triggered(), CaptureMode::Continuous {}] {
+            let (mut device, mut config_rx) = device_in(mode.clone());
+            device.set_probe_multiplier(ProbeType::X10);
+            assert!(
+                config_rx.has_changed().unwrap(),
+                "the probe must restart a {mode:?} capture"
+            );
+            assert!(matches!(
+                config_rx.borrow_and_update().probe_multiplier,
+                ProbeType::X10
+            ));
+        }
     }
 }
