@@ -385,6 +385,9 @@ pub struct PlotArea {
     width: u32,
 }
 
+/// One unbroken run of samples as (times, values).
+type Segment = (Vec<f64>, Vec<f64>);
+
 impl Default for PlotArea {
     fn default() -> Self {
         Self {
@@ -631,32 +634,10 @@ impl PlotArea {
                 });
             }
             CaptureModeFlat::DigitalStream => {
-                let buffer = self
-                    .digital_stream_buffers
-                    .entry(device.name.clone())
-                    .or_insert_with(DigitalStreamBuffer::new);
-
-                let window_s = device.get_digital_stream_buffer_window_s();
-                // Sync window before draining so step is correct for this frame's batches.
-                buffer.set_window_s(window_s);
-
-                while let Ok((channel_mask, us, batch)) = device.digital_batch_rx.try_recv() {
-                    buffer.add_batch(channel_mask, us, &batch);
-                }
-                buffer.cleanup(window_s * 2.0);
-                buffer.expire_idle_rate();
-
-                // Propagate the live rate estimate so the control panel can display it.
-                device.measured_digital_sample_rate_hz = buffer.sample_rate_hz;
-
-                let mask = device.get_digital_stream_channel_mask();
-                let has_data =
-                    (0..9).any(|ch| (mask >> ch) & 1 != 0 && device.enabled_channels[ch + 1]);
-
-                if !has_data {
+                let Some(channel_data) = self.get_digital_stream_data(device) else {
                     ui.label("No active channels");
                     return;
-                }
+                };
 
                 let plot = Plot::new(format!("digital_stream_plot_{device_idx}"))
                     .height(self.plot_height * 1.5)
@@ -666,16 +647,6 @@ impl PlotArea {
                     .allow_drag(true)
                     .allow_scroll(false)
                     .y_axis_min_width(40.0);
-
-                // Snapshot data outside the closure to avoid borrow conflict
-                let channel_data: Vec<Vec<(Vec<f64>, Vec<f64>)>> = (0..9)
-                    .map(|ch| {
-                        if (mask >> ch) & 1 == 0 || !device.enabled_channels[ch + 1] {
-                            return Vec::new();
-                        }
-                        buffer.get_channel_segments(ch, window_s)
-                    })
-                    .collect();
 
                 let colors = self.colors.clone();
                 plot.show(ui, |plot_ui| {
@@ -702,10 +673,55 @@ impl PlotArea {
             }
         }
     }
+
+    /// Feeds this frame's digital-stream batches into the device's buffer and returns,
+    /// per channel D0-D8, one (times, levels) segment per sampled run; a channel that is
+    /// not in the stream mask or not enabled gets none. `None` when no channel is both.
+    fn get_digital_stream_data(
+        &mut self,
+        device: &mut FleaScopeDevice,
+    ) -> Option<Vec<Vec<Segment>>> {
+        let buffer = self
+            .digital_stream_buffers
+            .entry(device.name.clone())
+            .or_insert_with(DigitalStreamBuffer::new);
+
+        let window_s = device.get_digital_stream_buffer_window_s();
+        // Sync window before draining so step is correct for this frame's batches.
+        buffer.set_window_s(window_s);
+
+        while let Ok((channel_mask, us, batch)) = device.digital_batch_rx.try_recv() {
+            buffer.add_batch(channel_mask, us, &batch);
+        }
+        buffer.cleanup(window_s * 2.0);
+        buffer.expire_idle_rate();
+
+        // Propagate the live rate estimate so the control panel can display it.
+        device.measured_digital_sample_rate_hz = buffer.sample_rate_hz;
+
+        let mask = device.get_digital_stream_channel_mask();
+        let has_data = (0..9).any(|ch| (mask >> ch) & 1 != 0 && device.enabled_channels[ch + 1]);
+        if !has_data {
+            return None;
+        }
+
+        Some(
+            (0..9)
+                .map(|ch| {
+                    if (mask >> ch) & 1 == 0 || !device.enabled_channels[ch + 1] {
+                        return Vec::new();
+                    }
+                    buffer.get_channel_segments(ch, window_s)
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use crate::device_worker::send_continuous_batch;
 
@@ -955,5 +971,117 @@ mod tests {
             (advanced - 56.0 * 8738e-6).abs() < 1e-9,
             "56 samples at 8738 us advanced the time axis by {advanced} s"
         );
+    }
+
+    type DigitalBatchTx = tokio::sync::mpsc::Sender<(u16, u32, Vec<u16>)>;
+
+    /// The UI side of a device in digital-stream mode with `channel_mask` selected and
+    /// no worker behind it, plus the sender the worker streams its batches into.
+    fn digital_stream_device(channel_mask: u16) -> (FleaScopeDevice, DigitalBatchTx) {
+        use crate::device::{CaptureConfig, CaptureMode, DeviceData, WaveformConfig, WorkerStatus};
+        use tokio::sync::{broadcast, mpsc, watch};
+
+        let (config_tx, _) = watch::channel(CaptureConfig {
+            probe_multiplier: fleascope_rs::ProbeType::X1,
+            mode: CaptureMode::DigitalStream {
+                channel_mask,
+                us_per_sample: 10,
+            },
+        });
+        let (_, status_rx) = watch::channel(WorkerStatus {
+            running: true,
+            connected: true,
+            update_rate: 0.0,
+        });
+        let (control_tx, _) = mpsc::channel(1);
+        let (_, notification_rx) = mpsc::channel(1);
+        let (waveform_tx, _) = watch::channel(WaveformConfig::default());
+        let (_, batch_rx) = broadcast::channel(1);
+        let (digital_tx, digital_rx) = mpsc::channel(10_000);
+        let data = Arc::new(arc_swap::ArcSwap::new(Arc::new(DeviceData {
+            x_values: Vec::new(),
+            data_points: Vec::new(),
+            last_update: Instant::now(),
+        })));
+        let mut device = FleaScopeDevice::new(
+            "scope".to_owned(),
+            config_tx.clone(),
+            data,
+            status_rx,
+            control_tx,
+            notification_rx,
+            config_tx.borrow().clone(),
+            waveform_tx,
+            WaveformConfig::default(),
+            batch_rx,
+            digital_rx,
+        );
+        device.set_digital_stream_channel_mask(channel_mask);
+        (device, digital_tx)
+    }
+
+    /// Streams `samples` at 100 kHz in 56-sample packets decoded with `stream_mask`.
+    fn stream(tx: &DigitalBatchTx, stream_mask: u16, samples: &[u16]) {
+        for packet in samples.chunks(56) {
+            tx.try_send((stream_mask, 10, packet.to_vec())).unwrap();
+        }
+    }
+
+    #[test]
+    fn digital_stream_plot_shows_only_selected_and_enabled_channels() {
+        // D0-D3 still arrive (queued before D3 was deselected); D2 is switched off.
+        let (mut device, tx) = digital_stream_device(0x007);
+        device.enabled_channels[1 + 2] = false;
+        stream(&tx, 0x00f, &[0x00f; 5600]);
+
+        let channels = PlotArea::default()
+            .get_digital_stream_data(&mut device)
+            .expect("D0 and D1 are active");
+
+        let drawn: Vec<bool> = channels
+            .iter()
+            .map(|segments| !segments.is_empty())
+            .collect();
+        assert_eq!(
+            drawn,
+            [true, true, false, false, false, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn digital_stream_plot_has_nothing_to_draw_without_a_selected_enabled_channel() {
+        let (mut device, tx) = digital_stream_device(0x001);
+        device.enabled_channels[1] = false;
+        stream(&tx, 0x001, &[0x001; 560]);
+        assert!(
+            PlotArea::default()
+                .get_digital_stream_data(&mut device)
+                .is_none()
+        );
+
+        // A single selected channel above D0 is enough.
+        let (mut device, tx) = digital_stream_device(0x002);
+        stream(&tx, 0x002, &[0x002; 560]);
+        assert!(
+            PlotArea::default()
+                .get_digital_stream_data(&mut device)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn digital_stream_keeps_twice_the_display_window_of_history() {
+        // 2.5 s streamed into the default 1 s window.
+        let (mut device, tx) = digital_stream_device(0x001);
+        let mut plot = PlotArea::default();
+        for _ in 0..5 {
+            stream(&tx, 0x001, &vec![0x001; 50_008]);
+            plot.get_digital_stream_data(&mut device);
+        }
+
+        let buffer = &plot.digital_stream_buffers["scope"];
+        let oldest = buffer.bins.front().unwrap().t;
+        let kept = buffer.last_t - oldest;
+        assert!((1.99..=2.0).contains(&kept), "kept {kept} s of history");
     }
 }
