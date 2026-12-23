@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Instant};
 use tokio::sync::watch;
 
 use crate::{
-    device_worker::{port_attached, FleaWorker},
+    device_worker::{FleaWorker, port_attached},
     worker_interface::FleaScopeDevice,
 };
 

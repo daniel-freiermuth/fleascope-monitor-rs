@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tokio::sync::watch::{self, Sender};
 
 use crate::device::{
-    CaptureConfig, CaptureMode, ControlCommand, DeviceData, Notification, TriggerConfig,
-    WaveformConfig, WorkerStatus, MAX_DIGITAL_US_PER_SAMPLE, MAX_TIME_FRAME, MIN_TIME_FRAME,
+    CaptureConfig, CaptureMode, ControlCommand, DeviceData, MAX_DIGITAL_US_PER_SAMPLE,
+    MAX_TIME_FRAME, MIN_TIME_FRAME, Notification, TriggerConfig, WaveformConfig, WorkerStatus,
 };
 
 #[derive(Clone)]
