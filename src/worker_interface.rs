@@ -13,6 +13,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use fleascope_rs::{ProbeType, Waveform};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch::{self, Sender};
 
 use crate::device::{
@@ -112,6 +113,17 @@ impl FleaScopeDevice {
     /// Current worker state (running / connected / update rate).
     pub fn status(&self) -> WorkerStatus {
         *self.status_rx.borrow()
+    }
+
+    /// How old the data shown for the capture mode is: a triggered capture counts from
+    /// when it was stored, a stream from the last batch the worker read.
+    pub fn data_age(&self) -> Duration {
+        match self.capture_mode {
+            CaptureModeFlat::Triggered => self.data.load().last_update.elapsed(),
+            CaptureModeFlat::Continuous | CaptureModeFlat::DigitalStream => {
+                self.status_rx.borrow().last_read.elapsed()
+            }
+        }
     }
 
     /// Signal that configuration has changed and data generation should restart
@@ -300,26 +312,37 @@ pub(crate) mod tests {
     pub(crate) fn device_in(
         mode: CaptureMode,
     ) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
-        let initial_config = CaptureConfig {
-            probe_multiplier: ProbeType::X1,
-            mode,
-        };
-        let (config_tx, mut config_rx) = watch::channel(initial_config.clone());
         let (_status_tx, status_rx) = watch::channel(WorkerStatus {
             running: true,
             connected: true,
             update_rate: 0.0,
+            last_read: Instant::now(),
         });
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
-        let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
-        let (waveform_tx, _waveform_rx) = watch::channel(WaveformConfig::default());
-        let (_batch_tx, batch_rx) = tokio::sync::broadcast::channel(1);
-        let (_digital_tx, digital_rx) = tokio::sync::mpsc::channel(1);
         let data = Arc::new(ArcSwap::new(Arc::new(DeviceData {
             x_values: Vec::new(),
             data_points: Vec::new(),
             last_update: Instant::now(),
         })));
+        device_on(mode, data, status_rx)
+    }
+
+    /// A device in `mode` showing a worker's `data` and status, with the receiver the
+    /// worker watches for config changes.
+    pub(crate) fn device_on(
+        mode: CaptureMode,
+        data: Arc<ArcSwap<DeviceData>>,
+        status_rx: watch::Receiver<WorkerStatus>,
+    ) -> (FleaScopeDevice, watch::Receiver<CaptureConfig>) {
+        let initial_config = CaptureConfig {
+            probe_multiplier: ProbeType::X1,
+            mode,
+        };
+        let (config_tx, mut config_rx) = watch::channel(initial_config.clone());
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
+        let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
+        let (waveform_tx, _waveform_rx) = watch::channel(WaveformConfig::default());
+        let (_batch_tx, batch_rx) = tokio::sync::broadcast::channel(1);
+        let (_digital_tx, digital_rx) = tokio::sync::mpsc::channel(1);
         let device = FleaScopeDevice::new(
             "test".into(),
             config_tx,
@@ -352,6 +375,36 @@ pub(crate) mod tests {
         match config.mode {
             CaptureMode::Triggered(TriggeredCaptureConfig { time_frame, .. }) => Some(time_frame),
             _ => None,
+        }
+    }
+
+    /// AGE in the control panel shows how old the data on screen is: the triggered
+    /// capture in `DeviceData`, or the stream's batches, which never reach it.
+    #[test]
+    fn data_age_follows_the_data_the_mode_shows() {
+        let captured = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        for (mode, age_s) in [
+            (triggered(), 10),
+            (CaptureMode::Continuous {}, 0),
+            (digital_stream(), 0),
+        ] {
+            let (_status_tx, status_rx) = watch::channel(WorkerStatus {
+                running: true,
+                connected: true,
+                update_rate: 0.0,
+                last_read: Instant::now(),
+            });
+            let data = Arc::new(ArcSwap::from_pointee(DeviceData {
+                x_values: Vec::new(),
+                data_points: Vec::new(),
+                last_update: captured,
+            }));
+            let (device, _config_rx) = device_on(mode.clone(), data, status_rx);
+            assert_eq!(
+                device.data_age().as_secs(),
+                age_s,
+                "AGE of a {mode:?} device"
+            );
         }
     }
 

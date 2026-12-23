@@ -865,6 +865,7 @@ mod tests {
             running: true,
             connected: true,
             update_rate: 0.0,
+            last_read: Instant::now(),
         });
         let (control_tx, _) = tokio::sync::mpsc::channel(1);
         let (_, notification_rx) = tokio::sync::mpsc::channel(1);
@@ -1221,6 +1222,7 @@ mod tests {
             running: true,
             connected: true,
             update_rate: 0.0,
+            last_read: Instant::now(),
         });
         let (control_tx, _) = mpsc::channel(1);
         let (_, notification_rx) = mpsc::channel(1);
