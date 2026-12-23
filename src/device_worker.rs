@@ -967,12 +967,13 @@ mod tests {
             .unwrap();
         waveform_tx.send(WaveformConfig::default()).unwrap();
 
-        // Lost-connection report, then the rejected Resume.
+        // Lost-connection report, then the rejected Resume. Bounded, so a missing
+        // notification fails the test instead of hanging it.
         for _ in 0..2 {
-            assert!(matches!(
-                notification_rx.recv().await,
-                Some(Notification::Error(_))
-            ));
+            let notification = tokio::time::timeout(Duration::from_secs(1), notification_rx.recv())
+                .await
+                .expect("worker must report the lost connection and the rejected Resume");
+            assert!(matches!(notification, Some(Notification::Error(_))));
         }
         assert!(!status_rx.borrow().running);
         assert!(!task.is_finished());
