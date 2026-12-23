@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::device::{
-    CaptureConfig, CaptureMode, ControlCommand, DataPoint, DeviceData, Notification, TriggerConfig,
-    TriggerSource, WaveformConfig, WorkerStatus,
+    CaptureConfig, CaptureMode, ControlCommand, DataPoint, DeviceData, Notification, TriggerSource,
+    TriggeredCaptureConfig, WaveformConfig, WorkerStatus,
 };
 
 /// How often a paused worker checks that its device is still attached.
@@ -284,19 +284,15 @@ impl FleaWorker {
             tracing::debug!("Device is running, starting data generation");
             let capture_config = self.config_change_rx.borrow_and_update().clone();
             let capture = match capture_config.mode {
-                CaptureMode::Triggered {
-                    trigger_config,
-                    time_frame,
-                } => {
+                CaptureMode::Triggered(triggered) => {
                     self.handle_triggered_capture(
                         capture_config.probe_multiplier,
-                        time_frame,
-                        trigger_config,
+                        triggered,
                         fleascope,
                     )
                     .await
                 }
-                CaptureMode::Continuous {} => {
+                CaptureMode::Continuous => {
                     self.handle_continuous_capture(capture_config.probe_multiplier, fleascope)
                         .await
                 }
@@ -368,8 +364,10 @@ impl FleaWorker {
     async fn handle_triggered_capture(
         &mut self,
         probe: ProbeType,
-        time_frame: f64,
-        trigger_config: TriggerConfig,
+        TriggeredCaptureConfig {
+            time_frame,
+            trigger_config,
+        }: TriggeredCaptureConfig,
         idle_scope: IdleFleaScope,
     ) -> Result<IdleFleaScope> {
         let probe = match probe {
@@ -716,7 +714,7 @@ mod tests {
     fn test_worker() -> (FleaWorker, watch::Receiver<WorkerStatus>) {
         let (_config_tx, config_change_rx) = watch::channel(CaptureConfig {
             probe_multiplier: ProbeType::X1,
-            mode: CaptureMode::Continuous {},
+            mode: CaptureMode::Continuous,
         });
         let (_control_tx, control_rx) = tokio::sync::mpsc::channel(1);
         let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
@@ -781,7 +779,7 @@ mod tests {
         let (mut worker, _status_rx) = test_worker();
         let (_config_tx, config_change_rx) = watch::channel(CaptureConfig {
             probe_multiplier: ProbeType::X1,
-            mode: CaptureMode::Continuous {},
+            mode: CaptureMode::Continuous,
         });
         let (_waveform_tx, waveform_rx) = watch::channel(WaveformConfig::default());
         worker.config_change_rx = config_change_rx;
@@ -810,7 +808,7 @@ mod tests {
         let (mut worker, status_rx) = test_worker();
         let (config_tx, config_change_rx) = watch::channel(CaptureConfig {
             probe_multiplier: ProbeType::X1,
-            mode: CaptureMode::Continuous {},
+            mode: CaptureMode::Continuous,
         });
         let (waveform_tx, waveform_rx) = watch::channel(WaveformConfig::default());
         let (control_tx, control_rx) = tokio::sync::mpsc::channel(32);
@@ -827,7 +825,7 @@ mod tests {
         config_tx
             .send(CaptureConfig {
                 probe_multiplier: ProbeType::X10,
-                mode: CaptureMode::Continuous {},
+                mode: CaptureMode::Continuous,
             })
             .unwrap();
         waveform_tx.send(WaveformConfig::default()).unwrap();
@@ -863,7 +861,7 @@ mod tests {
     fn attach_ui(worker: &mut FleaWorker) -> UiHandles {
         let (config_tx, config_change_rx) = watch::channel(CaptureConfig {
             probe_multiplier: ProbeType::X1,
-            mode: CaptureMode::Continuous {},
+            mode: CaptureMode::Continuous,
         });
         let (waveform_tx, waveform_rx) = watch::channel(WaveformConfig::default());
         let (control_tx, control_rx) = tokio::sync::mpsc::channel(32);

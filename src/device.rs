@@ -36,10 +36,7 @@ impl DeviceManager {
             .port;
         let initial_config = CaptureConfig {
             probe_multiplier: ProbeType::X1,
-            mode: CaptureMode::Triggered {
-                trigger_config: TriggerConfig::default(),
-                time_frame: 0.1,
-            },
+            mode: CaptureMode::Triggered(TriggeredCaptureConfig::default()),
         };
         let initial_waveform = WaveformConfig::default();
 
@@ -129,11 +126,8 @@ impl DeviceManager {
 
 #[derive(Debug, Clone)]
 pub enum CaptureMode {
-    Triggered {
-        trigger_config: TriggerConfig,
-        time_frame: f64,
-    },
-    Continuous {},
+    Triggered(TriggeredCaptureConfig),
+    Continuous,
     DigitalStream {
         channel_mask: u16,
         us_per_sample: u32,
@@ -261,6 +255,21 @@ impl Default for TriggerConfig {
             source: TriggerSource::Digital,
             analog: AnalogTrigger::start_capturing_when(0.0).auto(),
             digital: DigitalTrigger::start_capturing_when().is_matching(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggeredCaptureConfig {
+    pub time_frame: f64,
+    pub trigger_config: TriggerConfig,
+}
+
+impl Default for TriggeredCaptureConfig {
+    fn default() -> Self {
+        Self {
+            time_frame: 0.1,
+            trigger_config: TriggerConfig::default(),
         }
     }
 }

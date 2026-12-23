@@ -6,14 +6,10 @@ use tokio::sync::watch::{self, Sender};
 
 use crate::device::{
     CaptureConfig, CaptureMode, ControlCommand, DeviceData, MAX_DIGITAL_US_PER_SAMPLE,
-    MAX_TIME_FRAME, MIN_TIME_FRAME, Notification, TriggerConfig, WaveformConfig, WorkerStatus,
+    MAX_TIME_FRAME, MIN_TIME_FRAME, Notification, TriggerConfig, TriggeredCaptureConfig,
+    WaveformConfig, WorkerStatus,
 };
 
-#[derive(Clone)]
-pub struct TriggeredCaptureConfig {
-    pub time_frame: f64,
-    pub trigger_config: TriggerConfig,
-}
 #[derive(Clone)]
 pub struct ContinuousCaptureConfig {
     pub buffer_time: f64,
@@ -64,21 +60,14 @@ impl FleaScopeDevice {
         batch_rx: tokio::sync::broadcast::Receiver<Arc<[f64]>>,
         digital_batch_rx: tokio::sync::mpsc::Receiver<(u16, u32, Vec<u16>)>,
     ) -> Self {
-        let mut triggered_config = TriggeredCaptureConfig {
-            time_frame: 0.1,
-            trigger_config: TriggerConfig::default(),
-        };
+        let mut triggered_config = TriggeredCaptureConfig::default();
         let continuous_config = ContinuousCaptureConfig { buffer_time: 1.0 };
         let mode = match initial_config.mode {
-            CaptureMode::Triggered {
-                time_frame,
-                trigger_config,
-            } => {
-                triggered_config.time_frame = time_frame;
-                triggered_config.trigger_config = trigger_config;
+            CaptureMode::Triggered(t) => {
+                triggered_config = t;
                 CaptureModeFlat::Triggered
             }
-            CaptureMode::Continuous {} => CaptureModeFlat::Continuous,
+            CaptureMode::Continuous => CaptureModeFlat::Continuous,
             CaptureMode::DigitalStream { .. } => CaptureModeFlat::DigitalStream,
         };
         Self {
@@ -113,11 +102,8 @@ impl FleaScopeDevice {
     /// Signal that configuration has changed and data generation should restart
     fn signal_config_change(&self) {
         let cm = match self.capture_mode {
-            CaptureModeFlat::Triggered => CaptureMode::Triggered {
-                trigger_config: self.triggered_config.trigger_config.clone(),
-                time_frame: self.triggered_config.time_frame,
-            },
-            CaptureModeFlat::Continuous => CaptureMode::Continuous {},
+            CaptureModeFlat::Triggered => CaptureMode::Triggered(self.triggered_config.clone()),
+            CaptureModeFlat::Continuous => CaptureMode::Continuous,
             CaptureModeFlat::DigitalStream => CaptureMode::DigitalStream {
                 channel_mask: self.digital_stream_channel_mask,
                 us_per_sample: self.digital_stream_sample_interval_us,
