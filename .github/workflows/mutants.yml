@@ -1,0 +1,50 @@
+name: Mutants
+
+# Mutation-tests only the lines a pull request changes: every mutant cargo-mutants
+# generates there must be caught by `cargo test`. A whole-tree run (~430 mutants)
+# is too slow for a PR gate. Settings and the exclusion list for pixel-only egui
+# code are in .cargo/mutants.toml; `make mutants` runs the same thing locally.
+on:
+  pull_request:
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: cargo mutants (PR diff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+      # Restores the `test` job's master cache (same `cargo test --locked` build).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Diff against the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff --relative "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/pr.diff"
+      - name: List mutants in the diff
+        run: cargo mutants --list --in-diff "$RUNNER_TEMP/pr.diff"
+      # Exits non-zero on a missed mutant (2), a timeout (3) or a failing unmutated
+      # baseline (4). Running into the cap fails the step as well; if real PRs hit
+      # it, split the run with a matrix over `--shard k/n`.
+      - name: Test mutants in the diff
+        timeout-minutes: 30
+        run: cargo mutants --no-shuffle --in-place --in-diff "$RUNNER_TEMP/pr.diff"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: mutants.out
+          path: mutants.out
