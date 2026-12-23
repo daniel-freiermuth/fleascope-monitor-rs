@@ -46,6 +46,52 @@ pub fn send_continuous_batch(tx: &tokio::sync::broadcast::Sender<Arc<[f64]>>, ba
     }
 }
 
+/// Reads per second, measured over windows of at least a second.
+struct ReadRate {
+    count: u32,
+    since: Instant,
+    /// The capture mode the reads are counted for.
+    mode: Option<std::mem::Discriminant<CaptureMode>>,
+}
+
+impl ReadRate {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            since: Instant::now(),
+            mode: None,
+        }
+    }
+
+    /// Reads of another mode say nothing about `mode`: restarts the count when it
+    /// differs from the previous capture's. Returns whether it did.
+    fn restart_on_mode_change(&mut self, mode: &CaptureMode) -> bool {
+        let mode = std::mem::discriminant(mode);
+        let changed = self
+            .mode
+            .replace(mode)
+            .is_some_and(|previous| previous != mode);
+        if changed {
+            self.count = 0;
+            self.since = Instant::now();
+        }
+        changed
+    }
+
+    /// Counts a read; returns the rate of the window this read closes, if any.
+    fn count(&mut self) -> Option<f64> {
+        let elapsed = self.since.elapsed();
+        let rate = (elapsed >= Duration::from_secs(1)).then(|| {
+            let rate = f64::from(self.count) / elapsed.as_secs_f64();
+            self.count = 0;
+            self.since = Instant::now();
+            rate
+        });
+        self.count += 1;
+        rate
+    }
+}
+
 pub struct FleaWorker {
     pub data: Arc<ArcSwap<DeviceData>>,
     /// Single source of truth for the worker's state; only the worker loop sends.
@@ -184,6 +230,29 @@ impl FleaWorker {
         self.status_tx.send_modify(|status| status.running = true);
     }
 
+    /// Counts a read and publishes the update rate once a second.
+    fn count_read(&self, rate: &mut ReadRate) {
+        if let Some(update_rate) = rate.count() {
+            self.publish_update_rate(update_rate);
+        }
+    }
+
+    fn publish_update_rate(&self, update_rate: f64) {
+        // A pause during the capture already reset the rate; don't overwrite it.
+        self.status_tx.send_if_modified(|status| {
+            // Exact compare: any change in the computed rate must be published.
+            #[allow(
+                clippy::float_cmp,
+                reason = "change detection, not equality of measurements"
+            )]
+            let changed = status.running && status.update_rate != update_rate;
+            if changed {
+                status.update_rate = update_rate;
+            }
+            changed
+        });
+    }
+
     /// A successful read proves the device is reachable.
     fn mark_connected(&self) {
         self.status_tx.send_if_modified(|status| {
@@ -225,8 +294,7 @@ impl FleaWorker {
 
     /// Returns the scope on a clean stop, `None` once the connection is lost.
     async fn capture_loop(&mut self, mut fleascope: IdleFleaScope) -> Option<IdleFleaScope> {
-        let mut last_rate_update = Instant::now();
-        let mut read_count = 0;
+        let mut rate = ReadRate::new();
 
         loop {
             if let Ok(command) = self.control_rx.try_recv() {
@@ -283,25 +351,42 @@ impl FleaWorker {
 
             tracing::debug!("Device is running, starting data generation");
             let capture_config = self.config_change_rx.borrow_and_update().clone();
+            // A triggered capture publishes only once it completes, possibly never.
+            if rate.restart_on_mode_change(&capture_config.mode) {
+                self.publish_update_rate(0.0);
+            }
             let capture = match capture_config.mode {
                 CaptureMode::Triggered(triggered) => {
-                    self.handle_triggered_capture(
+                    let capture = self
+                        .handle_triggered_capture(
+                            capture_config.probe_multiplier,
+                            triggered,
+                            fleascope,
+                        )
+                        .await;
+                    self.count_read(&mut rate);
+                    capture
+                }
+                // Streams return only when stopped, so they count each batch themselves.
+                CaptureMode::Continuous => {
+                    self.handle_continuous_capture(
                         capture_config.probe_multiplier,
-                        triggered,
                         fleascope,
+                        &mut rate,
                     )
                     .await
-                }
-                CaptureMode::Continuous => {
-                    self.handle_continuous_capture(capture_config.probe_multiplier, fleascope)
-                        .await
                 }
                 CaptureMode::DigitalStream {
                     channel_mask,
                     us_per_sample,
                 } => {
-                    self.handle_digital_stream_capture(channel_mask, us_per_sample, fleascope)
-                        .await
+                    self.handle_digital_stream_capture(
+                        channel_mask,
+                        us_per_sample,
+                        fleascope,
+                        &mut rate,
+                    )
+                    .await
                 }
             };
             fleascope = match capture {
@@ -311,26 +396,6 @@ impl FleaWorker {
                     return None;
                 }
             };
-
-            if last_rate_update.elapsed() >= Duration::from_secs(1) {
-                let update_rate = read_count as f64 / last_rate_update.elapsed().as_secs_f64();
-                // A pause during the capture above already reset the rate; don't overwrite it.
-                self.status_tx.send_if_modified(|status| {
-                    // Exact compare: any change in the computed rate must be published.
-                    #[allow(
-                        clippy::float_cmp,
-                        reason = "change detection, not equality of measurements"
-                    )]
-                    let changed = status.running && status.update_rate != update_rate;
-                    if changed {
-                        status.update_rate = update_rate;
-                    }
-                    changed
-                });
-                read_count = 0;
-                last_rate_update = Instant::now();
-            }
-            read_count += 1;
         }
         Some(fleascope)
     }
@@ -546,6 +611,7 @@ impl FleaWorker {
         &mut self,
         probe: ProbeType,
         fleascope: IdleFleaScope,
+        rate: &mut ReadRate,
     ) -> Result<IdleFleaScope> {
         const BUFF_SIZE: usize = 512;
         let probe = match probe {
@@ -575,6 +641,7 @@ impl FleaWorker {
             match read_result {
                 Ok(batch_result) => {
                     self.mark_connected();
+                    self.count_read(rate);
                     match batch_result {
                         Ok(batch) => {
                             profiling::scope!("send_batch_channel");
@@ -618,6 +685,7 @@ impl FleaWorker {
         channel_mask: u16,
         us_per_sample: u32,
         fleascope: IdleFleaScope,
+        rate: &mut ReadRate,
     ) -> Result<IdleFleaScope> {
         let n_samples = IdleFleaScope::compute_n_samples_per_packet(channel_mask, us_per_sample);
         let mut streaming_scope =
@@ -647,6 +715,7 @@ impl FleaWorker {
             match batch_result {
                 Ok(bitmasks) => {
                     self.mark_connected();
+                    self.count_read(rate);
                     {
                         profiling::scope!("send_digital_batch_channel");
                         match self.digital_batch_tx.try_send((
@@ -887,6 +956,8 @@ mod tests {
         /// stream ends on CTRL-C with the prompt, like the firmware. `None` answers
         /// `digital_stream` with the prompt like any other command.
         digital_packets: Option<Vec<Vec<u8>>>,
+        /// Leave `scope` captures unanswered until CTRL-C, like a trigger that never fires.
+        trigger_never_fires: bool,
     }
 
     #[cfg(unix)]
@@ -895,6 +966,7 @@ mod tests {
             Self {
                 version: "3.1.0",
                 digital_packets: None,
+                trigger_never_fires: false,
             }
         }
     }
@@ -933,6 +1005,7 @@ mod tests {
                     let mut buf = [0u8; 256];
                     let mut line = Vec::new();
                     let mut streaming = false;
+                    let mut capturing = false;
                     let mut next_packet = 0;
                     while plugged.load(Ordering::SeqCst) {
                         match master.read(&mut buf) {
@@ -942,8 +1015,9 @@ mod tests {
                                     match byte {
                                         // CTRL-C ends a running command, which prints the prompt.
                                         0x03 => {
-                                            if streaming {
+                                            if streaming || capturing {
                                                 streaming = false;
+                                                capturing = false;
                                                 master.write_all(b"> ")?;
                                             }
                                             line.clear();
@@ -960,6 +1034,10 @@ mod tests {
                                             {
                                                 streaming = true;
                                                 next_packet = 0;
+                                            } else if firmware.trigger_never_fires
+                                                && command.starts_with(b"scope ")
+                                            {
+                                                capturing = true;
                                             } else {
                                                 master.write_all(b"> ")?;
                                             }
@@ -1550,6 +1628,115 @@ mod tests {
             device.wait_until_written(restarted_after_waveform).await,
             "a waveform change must stop the stream, apply it and restart: {:?}",
             device.written()
+        );
+
+        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop on Exit")
+            .expect("worker must not panic");
+        drop(ui);
+        device.remove_after_worker_closed_port();
+    }
+
+    /// RATE in the control panel shows `update_rate`. A stream runs until a setting
+    /// changes, so it must publish its own packet rate while it runs instead of leaving
+    /// up the rate of the triggered captures before it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn digital_stream_publishes_update_rate_while_running() {
+        const TRIGGERED_RATE: f64 = 20.0;
+        let (mut worker, mut status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        worker.digital_batch_tx = digital_tx;
+        worker
+            .status_tx
+            .send_modify(|status| status.update_rate = TRIGGERED_RATE);
+        ui.config_tx
+            .send(digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE))
+            .unwrap();
+        let (device, scope) = FakeFleaScope::plug_in_with(streaming_firmware());
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        #[allow(clippy::float_cmp, reason = "the seeded value is never computed")]
+        let published = tokio::time::timeout(
+            Duration::from_secs(3),
+            status_rx.wait_for(|status| status.update_rate != TRIGGERED_RATE),
+        )
+        .await
+        .is_ok();
+        let status = *status_rx.borrow();
+        assert!(
+            published,
+            "a running stream must publish its own rate: {status:?}"
+        );
+        assert!(
+            status.running && status.update_rate > 1.0,
+            "the stream reads packets continuously: {status:?}"
+        );
+        assert!(
+            device.written().ends_with(DIGITAL_START),
+            "the rate must come from the running stream, not a restart: {:?}",
+            device.written()
+        );
+
+        ui.control_tx.try_send(ControlCommand::Exit).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop on Exit")
+            .expect("worker must not panic");
+        drop(ui);
+        device.remove_after_worker_closed_port();
+    }
+
+    /// Switching from a stream to a triggered capture whose trigger has not fired
+    /// must not leave the stream's packet rate up as the RATE of the triggered mode.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_rate_is_cleared_when_switching_to_triggered() {
+        let (mut worker, mut status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        let (digital_tx, _digital_rx) = tokio::sync::mpsc::channel(64);
+        worker.digital_batch_tx = digital_tx;
+        ui.config_tx
+            .send(digital_stream_config(DIGITAL_MASK, DIGITAL_US_PER_SAMPLE))
+            .unwrap();
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            trigger_never_fires: true,
+            ..streaming_firmware()
+        });
+        worker.device_present = device.presence();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(3),
+            status_rx.wait_for(|status| status.update_rate > 1.0),
+        )
+        .await
+        .is_ok();
+        assert!(streamed, "the stream must publish its rate");
+
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Triggered(TriggeredCaptureConfig::default()),
+            })
+            .unwrap();
+        assert!(
+            device
+                .wait_until_written(|w| w.contains("\u{3}scope "))
+                .await,
+            "the stream must stop and a triggered capture start: {:?}",
+            device.written()
+        );
+        // Long enough for any rate window the stream left open to close.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let status = *status_rx.borrow();
+        assert!(
+            status.running && status.update_rate < 1.0,
+            "no triggered capture completed, yet RATE shows {status:?}"
         );
 
         ui.control_tx.try_send(ControlCommand::Exit).unwrap();
