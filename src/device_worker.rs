@@ -1,3 +1,26 @@
+//! The per-device worker task: owns the [`IdleFleaScope`] and runs captures for one
+//! scope, talking to the UI-side [`FleaScopeDevice`](crate::worker_interface::FleaScopeDevice)
+//! only through channels.
+//!
+//! Conventions every change here must keep:
+//!
+//! - **Status has one publisher.** Only the worker loop sends on `status_tx`; the UI
+//!   just reads [`WorkerStatus`]. Pause, resume, update rate and connection state all go
+//!   through the worker, so the UI never shows a state the worker is not in.
+//! - **Dropping the UI handle is the shutdown signal.** `FleaScopeDevice` owns the
+//!   config and waveform watch senders. Once it is dropped those channels close, and the
+//!   worker stops at its next check ([`FleaWorker::ui_dropped`], or a closed channel in
+//!   `wait_for_removal`). An explicit `ControlCommand::Exit` stops it too; removal sends
+//!   both, since `FleaScopeDevice::stop` consumes the handle.
+//! - **`Err` from a capture handler means the connection is lost.** The handlers return
+//!   `Result<IdleFleaScope, ConnectionLost>`: recoverable failures (bad trigger, firmware
+//!   refusing a mode) are reported to the UI and hand the scope back as `Ok`. A
+//!   `ConnectionLost` has already been published, and the worker then only waits to be
+//!   removed, never touching the port again.
+//! - **A paused worker polls for presence.** While paused nothing talks to the port, and
+//!   every fleascope-rs call on an unplugged port panics, so the pause wakes every
+//!   [`PRESENCE_POLL_INTERVAL`] to check `device_present` before it handles any command.
+
 use anyhow::{Error, Result, anyhow};
 use arc_swap::ArcSwap;
 use fleascope_rs::flea_scope::CaptureConfigError;
@@ -407,9 +430,10 @@ impl FleaWorker {
         Some(fleascope)
     }
 
-    /// After a lost connection the scope is gone, but `FleaScopeDevice` still holds the
-    /// senders and `.expect`s on every send. Keep the receivers alive and drain commands
-    /// until the device is removed (`Exit`) or its handle is dropped.
+    /// After a lost connection the scope is gone, but the UI can still send commands.
+    /// Keep the receivers alive and drain commands until the device is removed (`Exit`)
+    /// or its handle is dropped, so a calibration requested after the disconnect gets a
+    /// "Device disconnected" reply instead of a bare "channel closed" send error.
     async fn wait_for_removal(&mut self) {
         loop {
             tokio::select! {
@@ -898,9 +922,9 @@ mod tests {
         assert!(!status.running);
     }
 
-    /// After a lost connection the device stays in the UI, which `.expect`s on every
-    /// send to the worker (`worker_interface.rs`). The worker must keep its receivers
-    /// alive until the device is removed, rejecting commands it cannot serve.
+    /// After a lost connection the device stays in the UI, which can still send commands.
+    /// The worker must keep its receivers alive until the device is removed, answering
+    /// commands it cannot serve with a "Device disconnected" notification.
     #[tokio::test]
     async fn disconnected_worker_keeps_ui_channels_open_until_exit() {
         let (mut worker, status_rx) = test_worker();

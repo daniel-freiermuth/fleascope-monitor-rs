@@ -1,3 +1,10 @@
+//! Device registry and the types shared between the UI and the worker tasks.
+//!
+//! [`DeviceManager::add_device`] connects to a scope, creates every channel between the
+//! UI-side [`FleaScopeDevice`] and its [`FleaWorker`], and spawns the worker on tokio.
+//! [`DeviceManager::remove_device`] stops the worker by sending `Exit` and dropping the
+//! device handle; the worker owns the scope and tears it down itself.
+
 use arc_swap::ArcSwap;
 use fleascope_rs::{
     AnalogTrigger, AnalogTriggerBuilder, BitState, DigitalTrigger, FleaConnector,

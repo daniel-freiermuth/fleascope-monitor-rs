@@ -1,3 +1,14 @@
+//! The UI side of a device: [`FleaScopeDevice`] holds the user's settings and the
+//! sending ends of the channels to its worker task (see [`crate::device_worker`]).
+//!
+//! Setters change the local settings and push them to the worker; they never wait for
+//! it. Status is read from the worker's `watch` channel, which only the worker writes.
+//! A failed send means the worker has stopped or its command queue is full: control
+//! sends are logged, the calibration methods return the error for the UI to show. A
+//! disconnected worker keeps receiving until removal, so it can answer calibration
+//! requests itself. Dropping the device closes its channels, which tells the worker to
+//! shut down.
+
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use fleascope_rs::{ProbeType, Waveform};
