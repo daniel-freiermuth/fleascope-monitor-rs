@@ -470,7 +470,7 @@ impl PlotArea {
 
         ui.separator();
 
-        self.drop_stale_continuous_buffers(device_manager.get_devices_mut());
+        self.drop_stale_stream_buffers(device_manager.get_devices_mut());
 
         // Use a more efficient scroll area that takes available space
         let available_height = ui.available_height();
@@ -541,15 +541,19 @@ impl PlotArea {
             });
     }
 
-    /// Drops the continuous buffers of devices that are gone or no longer streaming, and
-    /// the batches still queued for the latter, so the next stream starts on an empty
-    /// plot instead of joining the old samples.
-    fn drop_stale_continuous_buffers(&mut self, devices: &mut [FleaScopeDevice]) {
+    /// Drops the stream buffers of devices that are gone or no longer in that stream's
+    /// mode, and the batches still queued for the latter, so the next stream starts on an
+    /// empty plot instead of joining the old samples.
+    fn drop_stale_stream_buffers(&mut self, devices: &mut [FleaScopeDevice]) {
         for device in devices.iter_mut() {
             if device.get_capture_mode() != CaptureModeFlat::Continuous
                 && !device.batch_rx.is_empty()
             {
                 device.batch_rx = device.batch_rx.resubscribe();
+            }
+            if device.get_capture_mode() != CaptureModeFlat::DigitalStream {
+                device.digital_stream_buffer = DigitalStreamBuffer::new();
+                while device.digital_batch_rx.try_recv().is_ok() {}
             }
         }
         self.continuous_buffers.retain(|name, _| {
@@ -928,7 +932,7 @@ mod tests {
 
     /// The analog data `PlotArea::ui` draws for each of `devices` in one frame.
     fn frame(plot: &mut PlotArea, devices: &mut [FleaScopeDevice]) -> Vec<Vec<f64>> {
-        plot.drop_stale_continuous_buffers(devices);
+        plot.drop_stale_stream_buffers(devices);
         devices
             .iter_mut()
             .map(|device| {
@@ -1422,6 +1426,61 @@ mod tests {
         let (mut device, tx) = digital_stream_device(0x002);
         stream(&tx, 0x002, &[0x002; 560]);
         assert!(PlotArea::get_digital_stream_data(&mut device).is_some());
+    }
+
+    /// The D0 levels `PlotArea::ui` draws for a device in digital-stream mode in one frame.
+    fn digital_stream_frame(plot: &mut PlotArea, device: &mut FleaScopeDevice) -> Vec<f64> {
+        plot.drop_stale_stream_buffers(std::slice::from_mut(device));
+        PlotArea::get_digital_stream_data(device)
+            .expect("D0 is active")
+            .swap_remove(0)
+            .into_iter()
+            .flat_map(|(_, levels)| levels)
+            .collect()
+    }
+
+    /// Returning to Digital Stream starts a new stream; the samples streamed before the
+    /// switch to Triggered must not be drawn as if they directly preceded it.
+    #[test]
+    fn digital_stream_plot_restarts_after_triggered_capture() {
+        let (mut device, tx) = digital_stream_device(0x001);
+        let mut plot = PlotArea::default();
+        // Not a whole number of bins, so the old stream also leaves a pending one.
+        stream(&tx, 0x001, &[0x001; 5600]);
+        assert!(digital_stream_frame(&mut plot, &mut device).contains(&1.0));
+
+        device.set_capture_mode(CaptureModeFlat::Triggered);
+        plot.drop_stale_stream_buffers(std::slice::from_mut(&mut device));
+        device.set_capture_mode(CaptureModeFlat::DigitalStream);
+        stream(&tx, 0x001, &[0; 5600]);
+        let levels = digital_stream_frame(&mut plot, &mut device);
+
+        assert_ne!(levels, [] as [f64; 0]);
+        assert!(
+            levels.iter().all(|&v| v < 0.5),
+            "old stream drawn: {levels:?}"
+        );
+    }
+
+    /// Batches still queued when the device left Digital Stream belong to the old stream
+    /// and must not be drawn before the new one.
+    #[test]
+    fn digital_batches_queued_before_continuous_capture_are_not_drawn() {
+        let (mut device, tx) = digital_stream_device(0x001);
+        let mut plot = PlotArea::default();
+        stream(&tx, 0x001, &[0x001; 5600]);
+
+        device.set_capture_mode(CaptureModeFlat::Continuous);
+        plot.drop_stale_stream_buffers(std::slice::from_mut(&mut device));
+        device.set_capture_mode(CaptureModeFlat::DigitalStream);
+        stream(&tx, 0x001, &[0; 5600]);
+        let levels = digital_stream_frame(&mut plot, &mut device);
+
+        assert_ne!(levels, [] as [f64; 0]);
+        assert!(
+            levels.iter().all(|&v| v < 0.5),
+            "old stream drawn: {levels:?}"
+        );
     }
 
     #[test]
