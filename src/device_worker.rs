@@ -529,7 +529,6 @@ impl FleaWorker {
             ProbeType::X1 => &self.x1,
             ProbeType::X10 => &self.x10,
         };
-        let probe_clone = probe.clone(); // Clone early to avoid borrowing issues
         let trigger_str = {
             profiling::scope!("trigger_string_conversion");
 
@@ -585,31 +584,30 @@ impl FleaWorker {
             match fleascope_for_read.try_get_result() {
                 Ok(ReadStatus::Done(scope, reading)) => {
                     self.mark_read();
-                    let data_copy = self.data.clone();
-                    tokio::spawn(async move {
-                        profiling::scope!("data_processing_pipeline");
+                    // Not in a spawned task: it would wait for this thread, which the
+                    // next capture keeps busy until its trigger fires.
+                    profiling::scope!("data_processing_pipeline");
 
-                        let processed = reading.map_err(Error::from).and_then(|reading| {
-                            profiling::scope!("convert_to_data_points");
-                            FleaWorker::reading_to_data_points(&reading, &probe_clone)
-                        });
-
-                        match processed {
-                            Ok((x_values, data_points)) => {
-                                profiling::scope!("update_shared_data");
-
-                                let new_data = DeviceData {
-                                    x_values,
-                                    data_points,
-                                    last_update: Instant::now(),
-                                };
-                                data_copy.store(Arc::new(new_data));
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to process triggered capture: {:#}", e);
-                            }
-                        }
+                    let processed = reading.map_err(Error::from).and_then(|reading| {
+                        profiling::scope!("convert_to_data_points");
+                        FleaWorker::reading_to_data_points(&reading, probe)
                     });
+
+                    match processed {
+                        Ok((x_values, data_points)) => {
+                            profiling::scope!("update_shared_data");
+
+                            let new_data = DeviceData {
+                                x_values,
+                                data_points,
+                                last_update: Instant::now(),
+                            };
+                            self.data.store(Arc::new(new_data));
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed to process triggered capture: {:#}", e);
+                        }
+                    }
                     return Ok(scope);
                 }
                 Ok(ReadStatus::Pending(scope)) => {
@@ -1154,6 +1152,9 @@ mod tests {
         /// stream ends on CTRL-C with the prompt, like the firmware. `None` answers
         /// `digital_stream` with the prompt like any other command.
         digital_packets: Option<Vec<Vec<u8>>>,
+        /// ADC values answered in turn, each as the one-sample reading of a `scope`
+        /// capture. Captures after the last one are answered as the fields below say.
+        capture_samples: &'static [u16],
         /// Leave `scope` captures unanswered until CTRL-C, like a trigger that never fires.
         trigger_never_fires: bool,
         /// Leave a continuous `stream` silent until CTRL-C, like a stalled stream.
@@ -1172,6 +1173,7 @@ mod tests {
             Self {
                 version: "3.1.0",
                 digital_packets: None,
+                capture_samples: &[],
                 trigger_never_fires: false,
                 stream_stays_silent: false,
                 streams_samples: false,
@@ -1221,6 +1223,10 @@ mod tests {
             Self::plug_in_with(FakeFirmware::default())
         }
 
+        #[allow(
+            clippy::too_many_lines,
+            reason = "one linear command loop of the fake device"
+        )]
         fn plug_in_with(firmware: FakeFirmware) -> (Self, IdleFleaScope) {
             use serialport::SerialPort as _;
             use std::io::{ErrorKind, Read as _, Write as _};
@@ -1242,6 +1248,7 @@ mod tests {
                     let mut packets: &[Vec<u8>] = &[];
                     let mut capturing = false;
                     let mut next_packet = 0;
+                    let mut capture_samples = firmware.capture_samples.iter();
                     while plugged.load(Ordering::SeqCst) {
                         match master.read(&mut buf) {
                             Ok(n) => {
@@ -1279,6 +1286,12 @@ mod tests {
                                                 streaming = true;
                                                 packets = &samples;
                                                 next_packet = 0;
+                                            } else if command.starts_with(b"scope ")
+                                                && let Some(sample) = capture_samples.next()
+                                            {
+                                                master.write_all(
+                                                    format!("{sample},1ff\n> ").as_bytes(),
+                                                )?;
                                             } else if (firmware.scope_waits()
                                                 && command.starts_with(b"scope "))
                                                 || (firmware.stream_stays_silent
@@ -2063,6 +2076,59 @@ mod tests {
         assert!(
             status.running && status.update_rate < 1.0,
             "no triggered capture completed for 2 s, yet RATE shows {status:?}"
+        );
+
+        drop(ui);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker must stop once the device is removed")
+            .expect("worker must not panic");
+        device.remove_after_worker_closed_port();
+    }
+
+    /// The worker starts the next capture as soon as one completes and then polls it
+    /// without yielding. The completed capture must reach the plot anyway, not only
+    /// once the next trigger fires.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newest_triggered_capture_is_shown_while_next_trigger_pending() {
+        const CAPTURES: &[u16] = &[1000, 2000, 3000];
+        let (mut worker, _status_rx) = test_worker();
+        let ui = attach_ui(&mut worker);
+        // An ADC value of 1000 reads as 3.3 V.
+        worker.x1.set_calibration(0.0, 1000.0);
+        ui.config_tx
+            .send(CaptureConfig {
+                probe_multiplier: ProbeType::X1,
+                mode: CaptureMode::Triggered(TriggeredCaptureConfig::default()),
+            })
+            .unwrap();
+        let (device, scope) = FakeFleaScope::plug_in_with(FakeFirmware {
+            capture_samples: CAPTURES,
+            trigger_never_fires: true,
+            ..FakeFirmware::default()
+        });
+        worker.device_present = device.presence();
+        let data = worker.data.clone();
+        let task = tokio::spawn(async move { worker.run(scope).await });
+
+        assert!(
+            device
+                .wait_until_written(|w| w.matches("scope ").count() > CAPTURES.len())
+                .await,
+            "the capture after the last answered one must start: {:?}",
+            device.written()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shown: Vec<f64> = data
+            .load()
+            .data_points
+            .iter()
+            .map(|point| point.analog_channel)
+            .collect();
+        assert!(
+            matches!(shown[..], [volts] if (volts - 9.9).abs() < 1e-9),
+            "the last of 3 captures reads 9.9 V, yet the plot shows {shown:?} V"
         );
 
         drop(ui);

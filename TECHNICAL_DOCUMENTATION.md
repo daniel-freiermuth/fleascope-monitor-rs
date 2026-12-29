@@ -9,5 +9,5 @@ This Rust-based oscilloscope GUI provides a high-performance interface for visua
 - **Command passing via tokio::watch::{watch,mpsc}**: Async message passing for lock-free hot loops.
 - Hardware device is owned by dedicated worker thread.
 - Tokio for async handling.
-- Post-processing in async for tightest hot loop.
+- A triggered capture is converted and published before the next one starts, so the plot always shows the newest capture.
 - Type-guarded device state machine (typestates) that allows fearless cancellation of running readings.
